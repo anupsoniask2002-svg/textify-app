@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'package.json'
       - 'capacitor.config.ts'
+      - 'scripts/**'
       - '.github/workflows/build-android.yml'
 
 jobs:
@@ -112,12 +113,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.0 with APK & AAB
+      - name: Publish GitHub Release v1.0.1 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Textify v1.0.0
-          body: "Firebase-connected Textify Android build (Auth, Firestore, WebRTC Voice & Video Calls, Files, Stickers, QR Friend Scanner)."
+          tag_name: v1.0.1
+          name: Textify v1.0.1
+          body: "Textify v1.0.1 — Fixed friend adding (Firestore rules + error UI), email verification screen, strict unique @usernames (prevents stealing), profile picture upload & chat sync, typo detection (@gmail.cm), real voice notes, GPS location sharing, atomic unread counts, read ticks, WebRTC ICE candidate queueing, and Android back button."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
