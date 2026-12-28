@@ -1,0 +1,17 @@
+{
+  "name": "Textify",
+  "short_name": "Textify",
+  "description": "Simple. Private. Fast. Firebase messaging and WebRTC calling app.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFFBF6",
+  "theme_color": "#EF8826",
+  "icons": [
+    {
+      "src": "/textify-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
