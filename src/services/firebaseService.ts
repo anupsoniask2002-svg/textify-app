@@ -1,5 +1,7 @@
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
@@ -14,6 +16,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -39,7 +42,7 @@ import type {
   ParticipantProfile,
   UserProfile,
 } from '../types';
-import { formatCurrentTime } from './storage';
+import { formatCurrentTime, formatDateDivider } from './storage';
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -49,17 +52,24 @@ const ICE_SERVERS: RTCConfiguration = {
   ],
 };
 
+/** Max file size stored inline inside a Firestore message doc (free Spark tier, zero card!) */
 export const MAX_INLINE_FILE_BYTES = 700 * 1024;
 
-function normalizeHandle(raw: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9._]/g, '');
-  return cleaned || `user${Math.floor(Math.random() * 9000 + 1000)}`;
+let signupInProgress = false;
+export function isSignupInProgress(): boolean {
+  return signupInProgress;
+}
+
+export function normalizeHandle(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9._]/g, '');
 }
 
 function toMillis(val: unknown): number {
   if (!val) return Date.now();
   if (typeof val === 'number') return val;
-  if (typeof (val as Timestamp).toMillis === 'function') return (val as Timestamp).toMillis();
+  if (typeof (val as Timestamp).toMillis === 'function') {
+    return (val as Timestamp).toMillis();
+  }
   return Date.now();
 }
 
@@ -67,163 +77,397 @@ function formatClockFromMs(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-function formatDateLabel(ms: number): string {
-  const d = new Date(ms);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return 'Today';
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return 'Yesterday';
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-}
-
 export function directChatId(uidA: string, uidB: string): string {
   return [uidA, uidB].sort().join('__');
 }
+
+function mapUserDoc(uid: string, d: Record<string, unknown>, authUser?: User | null): UserProfile {
+  return {
+    uid,
+    name: (d.name as string) || authUser?.displayName || 'Textify User',
+    email: ((d.email as string) || authUser?.email || '').toLowerCase(),
+    username: (d.username as string) || `@${uid.slice(0, 6).toLowerCase()}`,
+    bio: (d.bio as string) || 'Simple. Private. Fast.',
+    avatar: (d.avatar as string) || '',
+    online: Boolean(d.online ?? true),
+    emailVerified: authUser ? authUser.emailVerified : Boolean(d.emailVerified),
+    blockedIds: Array.isArray(d.blockedIds) ? (d.blockedIds as string[]) : [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// AUTH, EMAIL VERIFICATION & USER PROFILES
+// ---------------------------------------------------------------------------
 
 export async function signUpWithEmail(input: {
   name: string;
   username: string;
   email: string;
   password: string;
+  avatar?: string;
 }): Promise<UserProfile> {
-  const cred = await createUserWithEmailAndPassword(auth, input.email, input.password);
-  const uid = cred.user.uid;
+  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanName = input.name.trim();
   const slug = normalizeHandle(input.username);
-  let finalSlug = slug;
-  const existingUsername = await getDoc(doc(db, 'usernames', slug));
-  if (existingUsername.exists()) finalSlug = `${slug}_${uid.slice(0, 4).toLowerCase()}`;
-  const finalHandle = `@${finalSlug}`;
-  await updateAuthProfile(cred.user, { displayName: input.name });
-  const profile: UserProfile = {
-    uid, name: input.name, email: input.email, username: finalHandle,
-    bio: 'Simple. Private. Fast.', avatar: '', online: true,
-  };
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'users', uid), { ...profile, usernameKey: finalSlug, createdAt: serverTimestamp(), lastSeen: serverTimestamp() });
-  batch.set(doc(db, 'usernames', finalSlug), { uid, handle: finalHandle });
-  await batch.commit();
-  return profile;
+
+  if (!cleanName) throw new Error('Please enter your full name.');
+  if (slug.length < 3) throw new Error('Username must be at least 3 characters (a–z, 0–9, . or _).');
+  if (slug.length > 24) throw new Error('Username must be 24 characters or fewer.');
+
+  signupInProgress = true;
+  let createdUser: User | null = null;
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, input.password);
+    createdUser = cred.user;
+    const uid = cred.user.uid;
+
+    // Strictly enforce unique @username — reject & roll back Auth user if already taken
+    const existingUsername = await getDoc(doc(db, 'usernames', slug));
+    if (existingUsername.exists() && existingUsername.data().uid !== uid) {
+      await deleteUser(cred.user).catch(() => {});
+      createdUser = null;
+      throw new Error(`@${slug} is already taken. Please choose a different username.`);
+    }
+
+    const finalHandle = `@${slug}`;
+    await updateAuthProfile(cred.user, { displayName: cleanName }).catch(() => {});
+
+    const profile: UserProfile = {
+      uid,
+      name: cleanName,
+      email: cleanEmail,
+      username: finalHandle,
+      bio: 'Simple. Private. Fast.',
+      avatar: input.avatar || '',
+      online: true,
+      emailVerified: false,
+      blockedIds: [],
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'users', uid), {
+      uid: profile.uid,
+      name: profile.name,
+      email: profile.email,
+      username: profile.username,
+      usernameKey: slug,
+      bio: profile.bio,
+      avatar: profile.avatar,
+      online: true,
+      blockedIds: [],
+      createdAt: serverTimestamp(),
+      lastSeen: serverTimestamp(),
+    });
+    batch.set(doc(db, 'usernames', slug), { uid, handle: finalHandle });
+    await batch.commit();
+
+    // Send free Firebase email verification link
+    await sendEmailVerification(cred.user).catch(() => {});
+    return profile;
+  } catch (err) {
+    if (createdUser) {
+      await deleteUser(createdUser).catch(() => {});
+    }
+    throw err;
+  } finally {
+    signupInProgress = false;
+  }
 }
 
 export async function loginWithEmail(email: string, password: string): Promise<UserProfile> {
-  const cred = await signInWithEmailAndPassword(auth, email, password);
+  const cleanEmail = email.trim().toLowerCase();
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  await cred.user.reload().catch(() => {});
   await setUserPresence(cred.user.uid, true).catch(() => {});
   return ensureUserProfile(cred.user);
 }
 
 export async function resetPassword(email: string): Promise<void> {
-  await sendPasswordResetEmail(auth, email);
+  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+}
+
+export async function resendVerificationEmail(): Promise<void> {
+  if (!auth.currentUser) throw new Error('Please sign in first.');
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function reloadAndCheckVerified(): Promise<boolean> {
+  if (!auth.currentUser) return false;
+  await auth.currentUser.reload();
+  return auth.currentUser.emailVerified;
 }
 
 export async function logoutUser(uid?: string): Promise<void> {
-  if (uid) await setUserPresence(uid, false).catch(() => {});
+  if (uid) {
+    await setUserPresence(uid, false).catch(() => {});
+  }
   await signOut(auth);
 }
 
 export async function ensureUserProfile(user: User): Promise<UserProfile> {
   const snap = await getDoc(doc(db, 'users', user.uid));
   if (snap.exists()) {
-    const d = snap.data();
-    return {
-      uid: user.uid,
-      name: (d.name as string) || user.displayName || 'Textify User',
-      email: (d.email as string) || user.email || '',
-      username: (d.username as string) || `@${user.uid.slice(0, 6).toLowerCase()}`,
-      bio: (d.bio as string) || 'Simple. Private. Fast.',
-      avatar: (d.avatar as string) || '',
-      online: true,
-    };
+    return mapUserDoc(user.uid, snap.data(), user);
   }
-  const slug = normalizeHandle(user.email?.split('@')[0] || user.uid.slice(0, 6));
+  const baseSlug = normalizeHandle(user.email?.split('@')[0] || user.uid.slice(0, 6)) || 'user';
+  let slug = baseSlug;
+  const existing = await getDoc(doc(db, 'usernames', slug));
+  if (existing.exists() && existing.data().uid !== user.uid) {
+    slug = `${baseSlug}_${user.uid.slice(0, 4).toLowerCase()}`;
+  }
   const fallback: UserProfile = {
-    uid: user.uid, name: user.displayName || 'Textify User', email: user.email || '',
-    username: `@${slug}`, bio: 'Simple. Private. Fast.', avatar: '', online: true,
+    uid: user.uid,
+    name: user.displayName || 'Textify User',
+    email: (user.email || '').toLowerCase(),
+    username: `@${slug}`,
+    bio: 'Simple. Private. Fast.',
+    avatar: '',
+    online: true,
+    emailVerified: user.emailVerified,
+    blockedIds: [],
   };
-  await setDoc(doc(db, 'users', user.uid), { ...fallback, usernameKey: slug, createdAt: serverTimestamp(), lastSeen: serverTimestamp() });
-  await setDoc(doc(db, 'usernames', slug), { uid: user.uid, handle: fallback.username }, { merge: true });
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'users', user.uid), {
+    uid: fallback.uid,
+    name: fallback.name,
+    email: fallback.email,
+    username: fallback.username,
+    usernameKey: slug,
+    bio: fallback.bio,
+    avatar: '',
+    online: true,
+    blockedIds: [],
+    createdAt: serverTimestamp(),
+    lastSeen: serverTimestamp(),
+  });
+  batch.set(doc(db, 'usernames', slug), { uid: user.uid, handle: fallback.username });
+  await batch.commit();
   return fallback;
 }
 
 export async function updateRemoteUserProfile(
   uid: string,
-  patch: Partial<Pick<UserProfile, 'name' | 'username' | 'email' | 'avatar' | 'bio'>>
+  patch: Partial<Pick<UserProfile, 'name' | 'username' | 'avatar' | 'bio'>>
 ): Promise<UserProfile> {
   const userRef = doc(db, 'users', uid);
-  const updates: Record<string, unknown> = { ...patch, updatedAt: serverTimestamp() };
-  if (patch.username) {
-    const slug = normalizeHandle(patch.username);
-    updates.username = `@${slug}`;
-    updates.usernameKey = slug;
-    await setDoc(doc(db, 'usernames', slug), { uid, handle: `@${slug}` }, { merge: true });
+  const currentSnap = await getDoc(userRef);
+  const current = currentSnap.data() ?? {};
+  const oldSlug = (current.usernameKey as string) || normalizeHandle((current.username as string) || '');
+
+  const updates: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (patch.name !== undefined) {
+    const n = patch.name.trim();
+    if (!n) throw new Error('Name cannot be empty.');
+    updates.name = n;
+    if (auth.currentUser?.uid === uid) {
+      await updateAuthProfile(auth.currentUser, { displayName: n }).catch(() => {});
+    }
   }
+  if (patch.bio !== undefined) {
+    updates.bio = patch.bio.trim().slice(0, 140) || 'Simple. Private. Fast.';
+  }
+  if (patch.avatar !== undefined) {
+    updates.avatar = patch.avatar;
+  }
+
+  let newSlugToDelete: string | null = null;
+  if (patch.username !== undefined) {
+    const newSlug = normalizeHandle(patch.username);
+    if (newSlug.length < 3) {
+      throw new Error('Username must be at least 3 characters (a–z, 0–9, . or _).');
+    }
+    if (newSlug.length > 24) {
+      throw new Error('Username must be 24 characters or fewer.');
+    }
+    if (newSlug !== oldSlug) {
+      const takenSnap = await getDoc(doc(db, 'usernames', newSlug));
+      if (takenSnap.exists() && takenSnap.data().uid !== uid) {
+        throw new Error(`@${newSlug} is already taken. Try another handle.`);
+      }
+      await setDoc(doc(db, 'usernames', newSlug), { uid, handle: `@${newSlug}` });
+      newSlugToDelete = oldSlug || null;
+    }
+    updates.username = `@${newSlug}`;
+    updates.usernameKey = newSlug;
+  }
+
   await updateDoc(userRef, updates);
+
+  // Release old username index entry if changed
+  if (newSlugToDelete && newSlugToDelete !== updates.usernameKey) {
+    const oldRef = doc(db, 'usernames', newSlugToDelete);
+    const oldDoc = await getDoc(oldRef).catch(() => null);
+    if (oldDoc?.exists() && oldDoc.data().uid === uid) {
+      await deleteDoc(oldRef).catch(() => {});
+    }
+  }
+
   const snap = await getDoc(userRef);
-  const d = snap.data() ?? {};
-  return {
-    uid,
-    name: (d.name as string) || 'Textify User',
-    email: (d.email as string) || '',
-    username: (d.username as string) || '@user',
-    bio: (d.bio as string) || 'Simple. Private. Fast.',
-    avatar: (d.avatar as string) || '',
-    online: true,
-  };
+  const nextProfile = mapUserDoc(uid, snap.data() ?? {}, auth.currentUser);
+
+  // Propagate updated name / handle / profile picture to existing chats so friends see it live
+  try {
+    const chatsSnap = await getDocs(
+      query(collection(db, 'chats'), where('participants', 'array-contains', uid))
+    );
+    if (!chatsSnap.empty) {
+      const batch = writeBatch(db);
+      chatsSnap.docs.forEach((chatDoc) => {
+        batch.update(chatDoc.ref, {
+          [`participantProfiles.${uid}.name`]: nextProfile.name,
+          [`participantProfiles.${uid}.handle`]: nextProfile.username,
+          [`participantProfiles.${uid}.avatar`]: nextProfile.avatar,
+        });
+      });
+      await batch.commit();
+    }
+  } catch {
+    // Non-fatal if offline or no chats
+  }
+
+  return nextProfile;
+}
+
+export async function updateRemoteBlockedIds(uid: string, blockedIds: string[]): Promise<void> {
+  await setDoc(doc(db, 'users', uid), { blockedIds }, { merge: true });
 }
 
 export async function setUserPresence(uid: string, online: boolean): Promise<void> {
-  await setDoc(doc(db, 'users', uid), { online, lastSeen: serverTimestamp() }, { merge: true });
+  await setDoc(
+    doc(db, 'users', uid),
+    { online, lastSeen: serverTimestamp() },
+    { merge: true }
+  );
 }
+
+export function subscribeUserPresence(
+  uid: string,
+  onUpdate: (info: { online: boolean; lastSeen: string; name?: string; avatar?: string }) => void
+): Unsubscribe {
+  return onSnapshot(doc(db, 'users', uid), (snap) => {
+    if (!snap.exists()) return;
+    const d = snap.data();
+    const online = Boolean(d.online);
+    const lastMs = d.lastSeen ? toMillis(d.lastSeen) : Date.now();
+    const lastSeen = online
+      ? 'Online'
+      : `Last seen ${formatDateDivider(lastMs)} ${formatClockFromMs(lastMs)}`;
+    onUpdate({
+      online,
+      lastSeen,
+      name: d.name as string | undefined,
+      avatar: d.avatar as string | undefined,
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// FRIEND DISCOVERY & QR CODE ADDING
+// ---------------------------------------------------------------------------
 
 export async function findUserByQuery(raw: string): Promise<ParticipantProfile | null> {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+
+  // 1) QR code payload: textify://add/<uid>
   const qrMatch = trimmed.match(/^textify:\/\/add\/([A-Za-z0-9_-]+)/i);
   if (qrMatch) {
     const snap = await getDoc(doc(db, 'users', qrMatch[1]));
     if (snap.exists()) {
       const d = snap.data();
-      return { uid: snap.id, name: (d.name as string) || 'Textify User', handle: (d.username as string) || `@${snap.id.slice(0, 6)}`, email: (d.email as string) || '', avatar: (d.avatar as string) || '', online: Boolean(d.online) };
+      return {
+        uid: snap.id,
+        name: (d.name as string) || 'Textify User',
+        handle: (d.username as string) || `@${snap.id.slice(0, 6)}`,
+        email: (d.email as string) || '',
+        avatar: (d.avatar as string) || '',
+        online: Boolean(d.online),
+      };
     }
     return null;
   }
+
+  // 2) Email lookup (case-insensitive via lowercase stored field)
   if (trimmed.includes('@') && trimmed.includes('.')) {
     const q = query(collection(db, 'users'), where('email', '==', trimmed.toLowerCase()), limit(1));
     const res = await getDocs(q);
     if (!res.empty) {
       const snap = res.docs[0];
       const d = snap.data();
-      return { uid: snap.id, name: (d.name as string) || 'Textify User', handle: (d.username as string) || '@user', email: (d.email as string) || '', avatar: (d.avatar as string) || '', online: Boolean(d.online) };
+      return {
+        uid: snap.id,
+        name: (d.name as string) || 'Textify User',
+        handle: (d.username as string) || '@user',
+        email: (d.email as string) || '',
+        avatar: (d.avatar as string) || '',
+        online: Boolean(d.online),
+      };
     }
   }
+
+  // 3) Username lookup (@handle or plain handle)
   const slug = normalizeHandle(trimmed);
-  const unameSnap = await getDoc(doc(db, 'usernames', slug));
-  if (unameSnap.exists()) {
-    const snap = await getDoc(doc(db, 'users', unameSnap.data().uid as string));
-    if (snap.exists()) {
-      const d = snap.data();
-      return { uid: snap.id, name: (d.name as string) || 'Textify User', handle: (d.username as string) || `@${slug}`, email: (d.email as string) || '', avatar: (d.avatar as string) || '', online: Boolean(d.online) };
+  if (slug) {
+    const unameSnap = await getDoc(doc(db, 'usernames', slug));
+    if (unameSnap.exists()) {
+      const targetUid = unameSnap.data().uid as string;
+      const snap = await getDoc(doc(db, 'users', targetUid));
+      if (snap.exists()) {
+        const d = snap.data();
+        return {
+          uid: snap.id,
+          name: (d.name as string) || 'Textify User',
+          handle: (d.username as string) || `@${slug}`,
+          email: (d.email as string) || '',
+          avatar: (d.avatar as string) || '',
+          online: Boolean(d.online),
+        };
+      }
     }
   }
+
+  // 4) Direct UID fallback
   const byId = await getDoc(doc(db, 'users', trimmed));
   if (byId.exists()) {
     const d = byId.data();
-    return { uid: byId.id, name: (d.name as string) || 'Textify User', handle: (d.username as string) || '@user', email: (d.email as string) || '', avatar: (d.avatar as string) || '', online: Boolean(d.online) };
+    return {
+      uid: byId.id,
+      name: (d.name as string) || 'Textify User',
+      handle: (d.username as string) || '@user',
+      email: (d.email as string) || '',
+      avatar: (d.avatar as string) || '',
+      online: Boolean(d.online),
+    };
   }
+
   return null;
 }
 
-export async function openOrCreateDirectChat(me: UserProfile, friend: ParticipantProfile): Promise<string> {
+export async function openOrCreateDirectChat(
+  me: UserProfile,
+  friend: ParticipantProfile
+): Promise<string> {
   const chatId = directChatId(me.uid, friend.uid);
   const chatRef = doc(db, 'chats', chatId);
   const existing = await getDoc(chatRef);
+
   if (!existing.exists()) {
     await setDoc(chatRef, {
       participants: [me.uid, friend.uid],
       isGroup: false,
       participantProfiles: {
-        [me.uid]: { uid: me.uid, name: me.name, handle: me.username, avatar: me.avatar || '' },
-        [friend.uid]: { uid: friend.uid, name: friend.name, handle: friend.handle, avatar: friend.avatar || '' },
+        [me.uid]: {
+          uid: me.uid,
+          name: me.name,
+          handle: me.username,
+          avatar: me.avatar || '',
+        },
+        [friend.uid]: {
+          uid: friend.uid,
+          name: friend.name,
+          handle: friend.handle,
+          avatar: friend.avatar || '',
+        },
       },
       unread: { [me.uid]: 0, [friend.uid]: 0 },
       lastMessageText: '',
@@ -231,74 +475,164 @@ export async function openOrCreateDirectChat(me: UserProfile, friend: Participan
       lastMessageAt: serverTimestamp(),
       createdAt: serverTimestamp(),
     });
+  } else {
+    // Keep participant profiles fresh when re-opening
+    await updateDoc(chatRef, {
+      [`participantProfiles.${me.uid}`]: {
+        uid: me.uid,
+        name: me.name,
+        handle: me.username,
+        avatar: me.avatar || '',
+      },
+      [`participantProfiles.${friend.uid}`]: {
+        uid: friend.uid,
+        name: friend.name,
+        handle: friend.handle,
+        avatar: friend.avatar || '',
+      },
+    }).catch(() => {});
   }
-  await setDoc(doc(db, 'users', me.uid, 'friends', friend.uid), { uid: friend.uid, name: friend.name, handle: friend.handle, avatar: friend.avatar || '', addedAt: serverTimestamp() }, { merge: true });
+
+  await setDoc(
+    doc(db, 'users', me.uid, 'friends', friend.uid),
+    {
+      uid: friend.uid,
+      name: friend.name,
+      handle: friend.handle,
+      avatar: friend.avatar || '',
+      addedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
   return chatId;
 }
 
-export function subscribeChats(myUid: string, onUpdate: (chats: ChatThread[]) => void, onError?: (err: Error) => void): Unsubscribe {
+// ---------------------------------------------------------------------------
+// REAL-TIME CHATS & MESSAGES
+// ---------------------------------------------------------------------------
+
+export function subscribeChats(
+  myUid: string,
+  onUpdate: (chats: ChatThread[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
   const q = query(collection(db, 'chats'), where('participants', 'array-contains', myUid));
-  return onSnapshot(q, (snap) => {
-    const threads: ChatThread[] = snap.docs.map((d) => {
-      const data = d.data();
-      const participants = (data.participants as string[]) ?? [];
-      const profiles = (data.participantProfiles as Record<string, ParticipantProfile>) ?? {};
-      const peerUid = participants.find((p) => p !== myUid) ?? myUid;
-      const peer = profiles[peerUid];
-      const unreadMap = (data.unread as Record<string, number>) ?? {};
-      const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
-      return {
-        id: d.id, peerUid, participants,
-        name: (data.isGroup ? (data.groupName as string) : peer?.name) || 'Friend',
-        handle: (data.isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
-        avatar: data.isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
-        isGroup: Boolean(data.isGroup), memberCount: participants.length,
-        online: Boolean(peer?.online),
-        lastSeen: data.isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
-        unreadCount: Number(unreadMap[myUid] ?? 0),
-        lastMessageText: (data.lastMessageText as string) || '',
-        lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
-        lastMessageSenderId: (data.lastMessageSenderId as string) || '',
-        lastMessageAt: lastMs, messages: [],
-      };
-    });
-    threads.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
-    onUpdate(threads);
-  }, (err) => onError?.(err));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const threads: ChatThread[] = snap.docs.map((d) => {
+        const data = d.data();
+        const participants = (data.participants as string[]) ?? [];
+        const profiles = (data.participantProfiles as Record<string, ParticipantProfile>) ?? {};
+        const peerUid = participants.find((p) => p !== myUid) ?? myUid;
+        const peer = profiles[peerUid];
+        const unreadMap = (data.unread as Record<string, number>) ?? {};
+        const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
+
+        return {
+          id: d.id,
+          peerUid,
+          participants,
+          name: (data.isGroup ? (data.groupName as string) : peer?.name) || 'Friend',
+          handle: (data.isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
+          avatar: data.isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
+          isGroup: Boolean(data.isGroup),
+          memberCount: participants.length,
+          online: Boolean(peer?.online),
+          lastSeen: data.isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
+          unreadCount: Number(unreadMap[myUid] ?? 0),
+          lastMessageText: (data.lastMessageText as string) || '',
+          lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
+          lastMessageSenderId: (data.lastMessageSenderId as string) || '',
+          lastMessageAt: lastMs,
+          messages: [],
+        };
+      });
+
+      threads.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+      onUpdate(threads);
+    },
+    (err) => onError?.(err)
+  );
 }
 
-export function subscribeMessages(chatId: string, onUpdate: (messages: ChatMessage[]) => void): Unsubscribe {
-  const q = query(collection(db, 'chats', chatId, 'messages'), orderBy('createdAt', 'asc'), limit(150));
+export function subscribeMessages(
+  chatId: string,
+  onUpdate: (messages: ChatMessage[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'chats', chatId, 'messages'),
+    orderBy('createdAt', 'asc'),
+    limit(150)
+  );
   return onSnapshot(q, (snap) => {
-    onUpdate(snap.docs.map((d) => {
+    const msgs: ChatMessage[] = snap.docs.map((d) => {
       const data = d.data();
       const ms = toMillis(data.createdAt);
       return {
-        id: d.id, senderId: (data.senderId as string) || '', senderName: data.senderName as string | undefined,
-        text: data.text as string | undefined, stickerId: data.stickerId as string | undefined,
-        attachment: data.attachment as MessageAttachment | undefined, createdAt: ms,
-        time: formatClockFromMs(ms), status: (data.status as 'sent' | 'delivered' | 'read') || 'delivered',
+        id: d.id,
+        senderId: (data.senderId as string) || '',
+        senderName: data.senderName as string | undefined,
+        text: data.text as string | undefined,
+        stickerId: data.stickerId as string | undefined,
+        attachment: data.attachment as MessageAttachment | undefined,
+        createdAt: ms,
+        time: formatClockFromMs(ms),
+        status: (data.status as 'sent' | 'delivered' | 'read') || 'delivered',
       };
-    }));
+    });
+    onUpdate(msgs);
   });
 }
 
-async function bumpChatMeta(chatId: string, senderUid: string, peerUid: string | undefined, preview: string) {
-  const updates: Record<string, unknown> = { lastMessageText: preview, lastMessageSenderId: senderUid, lastMessageAt: serverTimestamp() };
+async function bumpChatMeta(
+  chatId: string,
+  senderUid: string,
+  peerUid: string | undefined,
+  preview: string
+) {
+  const updates: Record<string, unknown> = {
+    lastMessageText: preview,
+    lastMessageSenderId: senderUid,
+    lastMessageAt: serverTimestamp(),
+  };
   if (peerUid && peerUid !== senderUid) {
-    const snap = await getDoc(doc(db, 'chats', chatId));
-    updates[`unread.${peerUid}`] = Number(snap.data()?.unread?.[peerUid] ?? 0) + 1;
+    updates[`unread.${peerUid}`] = increment(1);
   }
   await updateDoc(doc(db, 'chats', chatId), updates);
 }
 
-export async function sendTextMessage(chatId: string, sender: UserProfile, peerUid: string | undefined, text: string): Promise<void> {
-  await addDoc(collection(db, 'chats', chatId, 'messages'), { senderId: sender.uid, senderName: sender.name, text, status: 'delivered', createdAt: serverTimestamp() });
+export async function sendTextMessage(
+  chatId: string,
+  sender: UserProfile,
+  peerUid: string | undefined,
+  text: string
+): Promise<void> {
+  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+    senderId: sender.uid,
+    senderName: sender.name,
+    text,
+    status: 'delivered',
+    createdAt: serverTimestamp(),
+  });
   await bumpChatMeta(chatId, sender.uid, peerUid, text);
 }
 
-export async function sendStickerMessage(chatId: string, sender: UserProfile, peerUid: string | undefined, stickerId: string, stickerLabel: string): Promise<void> {
-  await addDoc(collection(db, 'chats', chatId, 'messages'), { senderId: sender.uid, senderName: sender.name, stickerId, status: 'delivered', createdAt: serverTimestamp() });
+export async function sendStickerMessage(
+  chatId: string,
+  sender: UserProfile,
+  peerUid: string | undefined,
+  stickerId: string,
+  stickerLabel: string
+): Promise<void> {
+  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+    senderId: sender.uid,
+    senderName: sender.name,
+    stickerId,
+    status: 'delivered',
+    createdAt: serverTimestamp(),
+  });
   await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`);
 }
 
@@ -311,32 +645,96 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export async function sendFileMessage(chatId: string, sender: UserProfile, peerUid: string | undefined, file: File): Promise<{ usedStorage: boolean }> {
-  const sizeStr = file.size >= 1024 * 1024 ? `${(file.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+export async function sendFileMessage(
+  chatId: string,
+  sender: UserProfile,
+  peerUid: string | undefined,
+  file: File,
+  duration?: string
+): Promise<{ usedStorage: boolean }> {
+  const sizeStr =
+    file.size >= 1024 * 1024
+      ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  const kind: MessageAttachment['kind'] = ext === 'ppt' || ext === 'pptx' ? 'ppt' : ext === 'pdf' ? 'pdf' : file.type.startsWith('image/') ? 'image' : file.type.startsWith('audio/') ? 'audio' : 'doc';
+  const kind: MessageAttachment['kind'] =
+    ext === 'ppt' || ext === 'pptx'
+      ? 'ppt'
+      : ext === 'pdf'
+        ? 'pdf'
+        : file.type.startsWith('image/')
+          ? 'image'
+          : file.type.startsWith('audio/')
+            ? 'audio'
+            : 'doc';
+
   let url = '';
   let usedStorage = false;
+
   if (file.size <= MAX_INLINE_FILE_BYTES) {
     url = await fileToDataUrl(file);
   } else {
     try {
-      const sRef = storageRef(storage, `chats/${chatId}/${Date.now()}_${file.name}`);
+      const path = `chats/${chatId}/${Date.now()}_${file.name}`;
+      const sRef = storageRef(storage, path);
       await uploadBytes(sRef, file);
       url = await getDownloadURL(sRef);
       usedStorage = true;
     } catch {
-      throw new Error(`File is ${sizeStr}. Free Spark Firestore supports inline files up to 700 KB (Firebase Storage needs Blaze plan).`);
+      throw new Error(
+        `File is ${sizeStr}. Free Spark Firestore supports inline files up to 700 KB (Firebase Storage needs Blaze plan).`
+      );
     }
   }
-  const attachment: MessageAttachment = { kind, fileName: file.name, fileSize: sizeStr, mimeType: file.type || 'application/octet-stream', url };
-  await addDoc(collection(db, 'chats', chatId, 'messages'), { senderId: sender.uid, senderName: sender.name, attachment, status: 'delivered', createdAt: serverTimestamp() });
-  await bumpChatMeta(chatId, sender.uid, peerUid, `File: ${file.name}`);
+
+  const attachment: MessageAttachment = {
+    kind,
+    fileName: file.name,
+    fileSize: sizeStr,
+    mimeType: file.type || 'application/octet-stream',
+    url,
+    ...(duration ? { duration } : {}),
+  };
+
+  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+    senderId: sender.uid,
+    senderName: sender.name,
+    attachment,
+    status: 'delivered',
+    createdAt: serverTimestamp(),
+  });
+  const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
+  await bumpChatMeta(chatId, sender.uid, peerUid, preview);
   return { usedStorage };
 }
 
-export async function markChatRead(chatId: string, myUid: string): Promise<void> {
-  await updateDoc(doc(db, 'chats', chatId), { [`unread.${myUid}`]: 0 }).catch(() => {});
+export async function markChatRead(
+  chatId: string,
+  myUid: string,
+  sendReadReceipts = true
+): Promise<void> {
+  await updateDoc(doc(db, 'chats', chatId), {
+    [`unread.${myUid}`]: 0,
+  }).catch(() => {});
+  if (!sendReadReceipts) return;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'chats', chatId, 'messages'),
+        where('status', '==', 'delivered'),
+        limit(40)
+      )
+    );
+    const toRead = snap.docs.filter((d) => d.data().senderId !== myUid);
+    if (toRead.length > 0) {
+      const batch = writeBatch(db);
+      toRead.forEach((d) => batch.update(d.ref, { status: 'read' }));
+      await batch.commit();
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function deleteRemoteMessage(chatId: string, msgId: string): Promise<void> {
@@ -350,6 +748,10 @@ export async function clearRemoteChat(chatId: string): Promise<void> {
   batch.update(doc(db, 'chats', chatId), { lastMessageText: '', lastMessageSenderId: '' });
   await batch.commit();
 }
+
+// ---------------------------------------------------------------------------
+// REAL VOICE & VIDEO CALLS (WebRTC + Firestore Signaling + ICE Queue)
+// ---------------------------------------------------------------------------
 
 export interface LiveCallController {
   callId: string;
@@ -367,42 +769,94 @@ export async function startLiveWebRtcCall(params: {
   onConnected: () => void;
   onRemoteEnded: () => void;
 }): Promise<LiveCallController> {
-  const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: params.type === 'video' });
+  const localStream = await navigator.mediaDevices.getUserMedia({
+    audio: true,
+    video: params.type === 'video',
+  });
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
+  const pendingIce: RTCIceCandidateInit[] = [];
+
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
     event.streams[0]?.getTracks().forEach((track) => remoteStream.addTrack(track));
     params.onRemoteStream(remoteStream);
   };
+
   const callDocRef = doc(collection(db, 'calls'));
   const callId = callDocRef.id;
+  const offerCandidatesCol = collection(callDocRef, 'offerCandidates');
+  const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
+
   pc.onicecandidate = (event) => {
-    if (event.candidate) void addDoc(collection(callDocRef, 'offerCandidates'), event.candidate.toJSON());
+    if (event.candidate) {
+      void addDoc(offerCandidatesCol, event.candidate.toJSON());
+    }
   };
+
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
+
   await setDoc(callDocRef, {
-    callerId: params.me.uid, callerName: params.me.name, callerHandle: params.me.username, callerAvatar: params.me.avatar || '',
-    calleeId: params.callee.uid, calleeName: params.callee.name, calleeHandle: params.callee.handle, calleeAvatar: params.callee.avatar || '',
-    participants: [params.me.uid, params.callee.uid], type: params.type, status: 'ringing', durationSec: 0,
-    offer: { type: offer.type, sdp: offer.sdp }, createdAt: serverTimestamp(), timeLabel: formatCurrentTime(), dateLabel: 'Today',
+    callerId: params.me.uid,
+    callerName: params.me.name,
+    callerHandle: params.me.username,
+    callerAvatar: params.me.avatar || '',
+    calleeId: params.callee.uid,
+    calleeName: params.callee.name,
+    calleeHandle: params.callee.handle,
+    calleeAvatar: params.callee.avatar || '',
+    participants: [params.me.uid, params.callee.uid],
+    type: params.type,
+    status: 'ringing',
+    durationSec: 0,
+    offer: { type: offer.type, sdp: offer.sdp },
+    createdAt: serverTimestamp(),
+    timeLabel: formatCurrentTime(),
+    dateLabel: 'Today',
   });
+
+  const flushIce = async () => {
+    while (pendingIce.length > 0 && pc.remoteDescription) {
+      const next = pendingIce.shift();
+      if (next) await pc.addIceCandidate(new RTCIceCandidate(next)).catch(() => {});
+    }
+  };
+
   const unsubCall = onSnapshot(callDocRef, async (snap) => {
     const data = snap.data();
     if (!data) return;
     if (!pc.currentRemoteDescription && data.answer) {
       await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+      await flushIce();
       params.onConnected();
     }
-    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') params.onRemoteEnded();
+    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
+      params.onRemoteEnded();
+    }
   });
-  const unsubAnswerIce = onSnapshot(collection(callDocRef, 'answerCandidates'), (snap) => {
+
+  const unsubAnswerIce = onSnapshot(answerCandidatesCol, (snap) => {
     snap.docChanges().forEach((change) => {
-      if (change.type === 'added') void pc.addIceCandidate(new RTCIceCandidate(change.doc.data())).catch(() => {});
+      if (change.type === 'added') {
+        const raw = change.doc.data() as RTCIceCandidateInit;
+        if (pc.remoteDescription) {
+          void pc.addIceCandidate(new RTCIceCandidate(raw)).catch(() => {});
+        } else {
+          pendingIce.push(raw);
+        }
+      }
     });
   });
-  return { callId, pc, localStream, remoteStream, cleanup: () => { unsubCall(); unsubAnswerIce(); localStream.getTracks().forEach((t) => t.stop()); pc.close(); } };
+
+  const cleanup = () => {
+    unsubCall();
+    unsubAnswerIce();
+    localStream.getTracks().forEach((t) => t.stop());
+    pc.close();
+  };
+
+  return { callId, pc, localStream, remoteStream, cleanup };
 }
 
 export async function answerLiveWebRtcCall(params: {
@@ -411,59 +865,127 @@ export async function answerLiveWebRtcCall(params: {
   onConnected: () => void;
   onRemoteEnded: () => void;
 }): Promise<LiveCallController> {
-  const localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: params.incoming.type === 'video' });
+  const localStream = await navigator.mediaDevices.getUserMedia({
+    audio: true,
+    video: params.incoming.type === 'video',
+  });
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
+  const pendingIce: RTCIceCandidateInit[] = [];
+
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
     event.streams[0]?.getTracks().forEach((track) => remoteStream.addTrack(track));
     params.onRemoteStream(remoteStream);
   };
+
   const callDocRef = doc(db, 'calls', params.incoming.callId);
+  const offerCandidatesCol = collection(callDocRef, 'offerCandidates');
+  const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
+
   pc.onicecandidate = (event) => {
-    if (event.candidate) void addDoc(collection(callDocRef, 'answerCandidates'), event.candidate.toJSON());
+    if (event.candidate) {
+      void addDoc(answerCandidatesCol, event.candidate.toJSON());
+    }
   };
-  if (params.incoming.offer) await pc.setRemoteDescription(new RTCSessionDescription(params.incoming.offer));
+
+  const flushIce = async () => {
+    while (pendingIce.length > 0 && pc.remoteDescription) {
+      const next = pendingIce.shift();
+      if (next) await pc.addIceCandidate(new RTCIceCandidate(next)).catch(() => {});
+    }
+  };
+
+  if (params.incoming.offer) {
+    await pc.setRemoteDescription(new RTCSessionDescription(params.incoming.offer));
+    await flushIce();
+  }
   const answer = await pc.createAnswer();
   await pc.setLocalDescription(answer);
-  await updateDoc(callDocRef, { answer: { type: answer.type, sdp: answer.sdp }, status: 'connected' });
+
+  await updateDoc(callDocRef, {
+    answer: { type: answer.type, sdp: answer.sdp },
+    status: 'connected',
+  });
   params.onConnected();
+
   const unsubCall = onSnapshot(callDocRef, (snap) => {
     const data = snap.data();
     if (!data) return;
-    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') params.onRemoteEnded();
+    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
+      params.onRemoteEnded();
+    }
   });
-  const unsubOfferIce = onSnapshot(collection(callDocRef, 'offerCandidates'), (snap) => {
+
+  const unsubOfferIce = onSnapshot(offerCandidatesCol, (snap) => {
     snap.docChanges().forEach((change) => {
-      if (change.type === 'added') void pc.addIceCandidate(new RTCIceCandidate(change.doc.data())).catch(() => {});
+      if (change.type === 'added') {
+        const raw = change.doc.data() as RTCIceCandidateInit;
+        if (pc.remoteDescription) {
+          void pc.addIceCandidate(new RTCIceCandidate(raw)).catch(() => {});
+        } else {
+          pendingIce.push(raw);
+        }
+      }
     });
   });
-  return { callId: params.incoming.callId, pc, localStream, remoteStream, cleanup: () => { unsubCall(); unsubOfferIce(); localStream.getTracks().forEach((t) => t.stop()); pc.close(); } };
+
+  const cleanup = () => {
+    unsubCall();
+    unsubOfferIce();
+    localStream.getTracks().forEach((t) => t.stop());
+    pc.close();
+  };
+
+  return { callId: params.incoming.callId, pc, localStream, remoteStream, cleanup };
 }
 
-export async function updateCallStatus(callId: string, status: 'ended' | 'declined' | 'missed', durationSec = 0): Promise<void> {
-  await updateDoc(doc(db, 'calls', callId), { status, durationSec, endedAt: serverTimestamp() }).catch(() => {});
+export async function updateCallStatus(
+  callId: string,
+  status: 'ended' | 'declined' | 'missed',
+  durationSec = 0
+): Promise<void> {
+  await updateDoc(doc(db, 'calls', callId), {
+    status,
+    durationSec,
+    endedAt: serverTimestamp(),
+  }).catch(() => {});
 }
 
-export function subscribeIncomingCalls(myUid: string, onIncoming: (call: IncomingCallDoc | null) => void): Unsubscribe {
-  const q = query(collection(db, 'calls'), where('calleeId', '==', myUid), where('status', '==', 'ringing'));
+export function subscribeIncomingCalls(
+  myUid: string,
+  onIncoming: (call: IncomingCallDoc | null) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'calls'),
+    where('calleeId', '==', myUid),
+    where('status', '==', 'ringing')
+  );
   return onSnapshot(q, (snap) => {
-    if (snap.empty) { onIncoming(null); return; }
+    if (snap.empty) {
+      onIncoming(null);
+      return;
+    }
     const d = snap.docs[0];
     const data = d.data();
     onIncoming({
-      callId: d.id, callerId: data.callerId as string,
+      callId: d.id,
+      callerId: data.callerId as string,
       callerName: (data.callerName as string) || 'Friend',
       callerHandle: (data.callerHandle as string) || '@friend',
       callerAvatar: (data.callerAvatar as string) || '',
-      calleeId: data.calleeId as string, type: (data.type as CallType) || 'voice',
+      calleeId: data.calleeId as string,
+      type: (data.type as CallType) || 'voice',
       status: (data.status as string) || 'ringing',
       offer: data.offer as RTCSessionDescriptionInit | undefined,
     });
   });
 }
 
-export function subscribeCallHistory(myUid: string, onUpdate: (calls: CallRecord[]) => void): Unsubscribe {
+export function subscribeCallHistory(
+  myUid: string,
+  onUpdate: (calls: CallRecord[]) => void
+): Unsubscribe {
   const q = query(collection(db, 'calls'), where('participants', 'array-contains', myUid));
   return onSnapshot(q, (snap) => {
     const records: CallRecord[] = snap.docs.map((d) => {
@@ -471,18 +993,36 @@ export function subscribeCallHistory(myUid: string, onUpdate: (calls: CallRecord
       const ms = toMillis(data.createdAt);
       const isCaller = data.callerId === myUid;
       const status = (data.status as string) || 'ended';
-      const direction: CallDirection = status === 'missed' || (status === 'declined' && !isCaller) ? 'missed' : isCaller ? 'outgoing' : 'incoming';
+      const direction: CallDirection =
+        status === 'missed' || (status === 'declined' && !isCaller)
+          ? 'missed'
+          : isCaller
+            ? 'outgoing'
+            : 'incoming';
+
       return {
         id: d.id,
         contactId: isCaller ? (data.calleeId as string) : (data.callerId as string),
-        contactName: isCaller ? ((data.calleeName as string) || 'Friend') : ((data.callerName as string) || 'Friend'),
-        contactHandle: isCaller ? ((data.calleeHandle as string) || '@friend') : ((data.callerHandle as string) || '@friend'),
-        avatar: isCaller ? ((data.calleeAvatar as string) || '') : ((data.callerAvatar as string) || ''),
-        direction, type: (data.type as CallType) || 'voice',
-        dateLabel: formatDateLabel(ms), timeLabel: formatClockFromMs(ms), timestamp: ms,
-        durationSec: Number(data.durationSec ?? 0), networkLabel: 'Wi-Fi · Direct WebRTC',
+        contactName: isCaller
+          ? ((data.calleeName as string) || 'Friend')
+          : ((data.callerName as string) || 'Friend'),
+        contactHandle: isCaller
+          ? ((data.calleeHandle as string) || '@friend')
+          : ((data.callerHandle as string) || '@friend'),
+        avatar: isCaller
+          ? ((data.calleeAvatar as string) || '')
+          : ((data.callerAvatar as string) || ''),
+        direction,
+        type: (data.type as CallType) || 'voice',
+        dateLabel: formatDateDivider(ms),
+        timeLabel: formatClockFromMs(ms),
+        timestamp: ms,
+        durationSec: Number(data.durationSec ?? 0),
+        networkLabel: 'Wi-Fi · Direct WebRTC',
         qualityLabel: Number(data.durationSec ?? 0) > 0 ? 'HD Audio/Video' : status,
-        callerId: data.callerId as string, calleeId: data.calleeId as string, status: status as CallRecord['status'],
+        callerId: data.callerId as string,
+        calleeId: data.calleeId as string,
+        status: status as CallRecord['status'],
       };
     });
     records.sort((a, b) => b.timestamp - a.timestamp);
@@ -494,7 +1034,13 @@ export async function deleteCallRecord(callId: string): Promise<void> {
   await deleteDoc(doc(db, 'calls', callId));
 }
 
-export async function saveFriendCallMetadata(chatId: string, me: UserProfile, friend: ParticipantProfile) {
-  await updateDoc(doc(db, 'users', me.uid), { friendIds: arrayUnion(friend.uid) }).catch(() => {});
+export async function saveFriendCallMetadata(
+  chatId: string,
+  me: UserProfile,
+  friend: ParticipantProfile
+) {
+  await updateDoc(doc(db, 'users', me.uid), {
+    friendIds: arrayUnion(friend.uid),
+  }).catch(() => {});
   return chatId;
 }
