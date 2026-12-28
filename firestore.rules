@@ -1,28 +1,46 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // User profiles — authenticated users can search/read profiles to add friends via QR
     match /users/{userId} {
       allow read: if request.auth != null;
       allow write: if request.auth != null && request.auth.uid == userId;
+
       match /friends/{friendId} {
         allow read, write: if request.auth != null && request.auth.uid == userId;
       }
     }
+
+    // Public username -> uid index for unique @username lookup (prevents stealing another user's handle)
     match /usernames/{slug} {
       allow read: if request.auth != null;
-      allow create, update: if request.auth != null && request.resource.data.uid == request.auth.uid;
+      allow create: if request.auth != null && request.resource.data.uid == request.auth.uid;
+      allow update: if request.auth != null
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid;
+      allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
     }
+
+    // Direct & group chats — allow checking non-existent chatId so openOrCreateDirectChat succeeds
     match /chats/{chatId} {
-      allow read, update, delete: if request.auth != null && request.auth.uid in resource.data.participants;
+      allow read: if request.auth != null
+        && (resource == null || request.auth.uid in resource.data.participants);
       allow create: if request.auth != null && request.auth.uid in request.resource.data.participants;
+      allow update, delete: if request.auth != null && request.auth.uid in resource.data.participants;
+
       match /messages/{msgId} {
         allow read, create, update, delete: if request.auth != null
           && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
       }
     }
+
+    // WebRTC call signaling & history — only caller and callee
     match /calls/{callId} {
-      allow read, update, delete: if request.auth != null && request.auth.uid in resource.data.participants;
+      allow read: if request.auth != null
+        && (resource == null || request.auth.uid in resource.data.participants);
       allow create: if request.auth != null && request.auth.uid in request.resource.data.participants;
+      allow update, delete: if request.auth != null && request.auth.uid in resource.data.participants;
+
       match /{subcollection}/{candId} {
         allow read, write: if request.auth != null
           && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participants;

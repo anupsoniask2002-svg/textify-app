@@ -21,6 +21,7 @@ export interface MessageAttachment {
   fileName: string;
   fileSize: string;
   mimeType?: string;
+  /** Either an inline DataURL (<= 700KB free Firestore) or a Firebase Storage URL */
   url?: string;
   duration?: string;
 }
@@ -49,6 +50,7 @@ export interface ParticipantProfile {
 
 export interface ChatThread {
   id: string;
+  /** Other participant UID for 1-on-1 chats */
   peerUid?: string;
   participants: string[];
   name: string;
@@ -98,6 +100,8 @@ export interface UserProfile {
   bio: string;
   avatar: string;
   online?: boolean;
+  emailVerified?: boolean;
+  blockedIds?: string[];
 }
 
 export interface AppSettings {
@@ -140,6 +144,7 @@ export interface ActiveCallSession {
   cameraOn: boolean;
   minimized: boolean;
   participants: string[];
+  /** True when backed by live Firestore + WebRTC signaling */
   isLiveWebRtc: boolean;
 }
 

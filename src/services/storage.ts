@@ -1,7 +1,11 @@
 import { SEED_STATE } from '../data/seed';
 import type { TextifyState } from '../types';
 
-const STORAGE_KEY = 'textify_local_state_v2';
+/**
+ * Local UI preferences persistence (theme, font size, notification toggles, welcome banner).
+ * Account data, chats, files, and call logs are stored in Firebase Cloud Firestore.
+ */
+const STORAGE_KEY = 'textify_prefs_v2';
 
 export function loadLocalState(): TextifyState {
   try {
@@ -10,12 +14,16 @@ export function loadLocalState(): TextifyState {
     const parsed = JSON.parse(raw) as Partial<TextifyState>;
     return {
       ...structuredClone(SEED_STATE),
-      ...parsed,
-      profile: { ...SEED_STATE.profile, ...(parsed.profile ?? {}) },
-      settings: { ...SEED_STATE.settings, ...(parsed.settings ?? {}) },
+      welcomeDismissed: Boolean(parsed.welcomeDismissed),
+      settings: {
+        ...SEED_STATE.settings,
+        ...(parsed.settings ?? {}),
+      },
       blockedContactIds: Array.isArray(parsed.blockedContactIds)
         ? parsed.blockedContactIds
         : [],
+      chats: [],
+      calls: [],
     };
   } catch {
     return structuredClone(SEED_STATE);
@@ -27,14 +35,23 @@ export function saveLocalState(state: TextifyState): void {
     window.localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({
-        settings: state.settings,
         welcomeDismissed: state.welcomeDismissed,
+        settings: state.settings,
         blockedContactIds: state.blockedContactIds,
       })
     );
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota errors in restricted WebViews
   }
+}
+
+export function resetLocalState(): TextifyState {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  return structuredClone(SEED_STATE);
 }
 
 export function getLocalStorageUsageBytes(): number {
@@ -69,7 +86,20 @@ export function formatDurationCallClock(totalSec: number): string {
 }
 
 export function formatCurrentTime(): string {
-  return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return new Date().toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function formatDateDivider(ms: number): string {
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
 export function formatDurationHuman(totalSec: number): string {

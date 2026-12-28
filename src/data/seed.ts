@@ -1,13 +1,17 @@
 import type { TextifyState } from '../types';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 
+/**
+ * Clean default local preferences state.
+ * All users, friends, chats, messages, and call logs live in Firebase (textify-9ba00).
+ */
 export const SEED_STATE: TextifyState = {
   profile: {
-    uid: 'guest',
-    name: 'Textify User',
+    uid: '',
+    name: '',
     email: '',
-    username: '@user',
+    username: '',
     bio: 'Simple. Private. Fast.',
     avatar: '',
   },
@@ -23,7 +27,7 @@ export const SEED_STATE: TextifyState = {
     readReceipts: true,
     lastSeenVisible: true,
     appLock: false,
-    twoStep: true,
+    twoStep: false,
     autoDownloadWifi: true,
     language: 'English',
     simulatedReplies: false,
