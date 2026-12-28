@@ -234,7 +234,7 @@ export const App: React.FC = () => {
             onSelectCall={(id) => setRoute({ name: 'call-details', callId: id })}
             onDeleteCall={async (id) => { await deleteCallRecord(id); setHomeTab('calls'); setRoute({ name: 'home' }); showToast('Call record deleted'); }}
             onToggleBlock={(cid) => { setBlockedIds((prev) => (prev.includes(cid) ? prev.filter((i) => i !== cid) : [...prev, cid])); showToast('Block status updated'); }}
-            hasMiniCallBar={showMiniCallBar}
+            hasMiniCallBar={showMiniBar}
           />
         )}
         {route.name === 'settings' && profile && (
