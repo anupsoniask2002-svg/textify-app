@@ -197,7 +197,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 : call.screenSharing
                   ? 'Sharing screen'
                   : call.phase === 'ringing'
-                    ? 'Calling…'
+                    ? call.direction === 'incoming'
+                      ? 'Connecting…'
+                      : 'Calling…'
                     : formatDurationCallClock(call.elapsedSec)}
             </span>
           </div>
@@ -385,50 +387,52 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           >
             <MoreVertical size={20} strokeWidth={2} />
           </button>
-
-          {menuOpen && (
-            <>
-              <div
-                className="fixed inset-0 z-30"
-                onClick={() => setMenuOpen(false)}
-                aria-hidden="true"
-              />
-              <div
-                role="menu"
-                className="absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-disabled={peerIsSharing}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    if (peerIsSharing) {
-                      onToast(`${call.contactName} is already sharing their screen.`);
-                      return;
-                    }
-                    onToggleScreenShare();
-                  }}
-                  className={`flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium ${
-                    peerIsSharing
-                      ? 'text-[var(--ink-muted)] opacity-60'
-                      : 'text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]'
-                  }`}
-                >
-                  <MonitorUp size={15} />
-                  <span>
-                    {call.screenSharing
-                      ? 'Stop sharing'
-                      : peerIsSharing
-                        ? 'Screen in use'
-                        : 'Share screen'}
-                  </span>
-                </button>
-              </div>
-            </>
-          )}
         </div>
       </header>
+
+      {/* Root-level backdrop & menu so outside taps anywhere on call screen close it */}
+      {menuOpen && (
+        <>
+          <div
+            className="absolute inset-0 z-[35]"
+            onClick={() => setMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="menu"
+            style={{ top: 'calc(max(10px, env(safe-area-inset-top)) + 48px)' }}
+            className="menu-pop absolute right-3 z-[40] w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.16)] ring-1 ring-[var(--border-subtle)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              aria-disabled={peerIsSharing}
+              onClick={() => {
+                setMenuOpen(false);
+                if (peerIsSharing) {
+                  onToast(`${call.contactName} is already sharing their screen.`);
+                  return;
+                }
+                onToggleScreenShare();
+              }}
+              className={`flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium ${
+                peerIsSharing
+                  ? 'text-[var(--ink-muted)] opacity-60'
+                  : 'text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]'
+              }`}
+            >
+              <MonitorUp size={15} />
+              <span>
+                {call.screenSharing
+                  ? 'Stop sharing'
+                  : peerIsSharing
+                    ? 'Screen in use'
+                    : 'Share screen'}
+              </span>
+            </button>
+          </div>
+        </>
+      )}
 
       <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 -mt-4">
         <div className="relative flex items-center justify-center">
@@ -458,7 +462,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             aria-hidden="true"
           />
           <span className="text-[19px] font-semibold tracking-[0.02em] text-[var(--ink-primary)] tabular-nums">
-            {call.phase === 'ringing' ? 'Calling…' : formatDurationCallClock(call.elapsedSec)}
+            {call.phase === 'ringing'
+              ? call.direction === 'incoming'
+                ? 'Connecting…'
+                : 'Calling…'
+              : formatDurationCallClock(call.elapsedSec)}
           </span>
         </div>
 
