@@ -1120,6 +1120,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           title={pinDialog.title}
           subtitle={pinDialog.subtitle}
           allowDeviceAuthOption={pinDialog.allowDeviceAuthOption}
+          soundEnabled={settings.messageSounds}
+          vibrateEnabled={settings.vibration}
           onSuccess={pinDialog.onSuccess}
           onCancel={() => setPinDialog(null)}
         />
