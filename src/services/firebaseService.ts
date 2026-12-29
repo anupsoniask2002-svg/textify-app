@@ -881,6 +881,38 @@ export async function markChatRead(
 
 export async function deleteRemoteMessage(chatId: string, msgId: string): Promise<void> {
   await deleteDoc(doc(db, 'chats', chatId, 'messages', msgId));
+  // Keep Home screen preview in sync if the newest message was deleted
+  try {
+    const latestSnap = await getDocs(
+      query(collection(db, 'chats', chatId, 'messages'), orderBy('createdAt', 'desc'), limit(1))
+    );
+    if (latestSnap.empty) {
+      await updateDoc(doc(db, 'chats', chatId), {
+        lastMessageText: '',
+        lastMessageSenderId: '',
+        lastMessageStatus: 'sent',
+      });
+    } else {
+      const m = latestSnap.docs[0].data();
+      const preview = m.text
+        ? String(m.text)
+        : m.stickerId
+          ? 'Sticker'
+          : m.attachment?.kind === 'audio'
+            ? `Voice note (${m.attachment.duration || m.attachment.fileSize || ''})`
+            : m.attachment?.fileName
+              ? `File: ${m.attachment.fileName}`
+              : '';
+      await updateDoc(doc(db, 'chats', chatId), {
+        lastMessageText: preview,
+        lastMessageSenderId: String(m.senderId || ''),
+        lastMessageStatus: (m.status as MessageStatus) || 'sent',
+        lastMessageAt: m.createdAt || serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function clearRemoteChat(chatId: string): Promise<void> {
@@ -922,7 +954,93 @@ export interface LiveCallController {
   pc: RTCPeerConnection;
   localStream: MediaStream;
   remoteStream: MediaStream;
+  startScreenShare: () => Promise<MediaStream>;
+  stopScreenShare: () => Promise<void>;
   cleanup: () => void;
+}
+
+function attachScreenShareHelpers(params: {
+  pc: RTCPeerConnection;
+  callDocRef: ReturnType<typeof doc>;
+  localStream: MediaStream;
+  getOfferSeq: () => number;
+  setOfferSeq: (n: number) => void;
+}) {
+  let screenStream: MediaStream | null = null;
+  let originalCamTrack: MediaStreamTrack | null =
+    params.localStream.getVideoTracks()[0] ?? null;
+  let addedVideoSender: RTCRtpSender | null = null;
+
+  const renegotiate = async () => {
+    const nextSeq = params.getOfferSeq() + 1;
+    params.setOfferSeq(nextSeq);
+    const offer = await params.pc.createOffer();
+    await params.pc.setLocalDescription(offer);
+    await updateDoc(params.callDocRef, {
+      offer: { type: offer.type, sdp: offer.sdp },
+      offerSeq: nextSeq,
+    });
+  };
+
+  const startScreenShare = async (): Promise<MediaStream> => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error(
+        'Screen share is not supported inside this Android WebView yet (works in Chrome/web browsers).'
+      );
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: false,
+    });
+    screenStream = stream;
+    const screenTrack = stream.getVideoTracks()[0];
+    if (!screenTrack) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error('Could not capture screen video.');
+    }
+
+    const videoSender = params.pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (videoSender) {
+      if (!originalCamTrack) originalCamTrack = videoSender.track;
+      await videoSender.replaceTrack(screenTrack);
+    } else {
+      addedVideoSender = params.pc.addTrack(screenTrack, stream);
+      await renegotiate();
+    }
+    return stream;
+  };
+
+  const stopScreenShare = async (): Promise<void> => {
+    if (screenStream) {
+      screenStream.getTracks().forEach((t) => t.stop());
+      screenStream = null;
+    }
+    if (addedVideoSender) {
+      try {
+        params.pc.removeTrack(addedVideoSender);
+      } catch {
+        // Ignore
+      }
+      addedVideoSender = null;
+      await renegotiate().catch(() => {});
+    } else if (originalCamTrack) {
+      const videoSender = params.pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (videoSender) {
+        await videoSender.replaceTrack(originalCamTrack).catch(() => {});
+      }
+    }
+  };
+
+  return {
+    startScreenShare,
+    stopScreenShare,
+    cleanupScreen: () => {
+      if (screenStream) {
+        screenStream.getTracks().forEach((t) => t.stop());
+        screenStream = null;
+      }
+    },
+  };
 }
 
 export async function startLiveWebRtcCall(params: {
@@ -940,11 +1058,16 @@ export async function startLiveWebRtcCall(params: {
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const pendingIce: RTCIceCandidateInit[] = [];
+  let offerSeq = 1;
+  let answerSeqHandled = 0;
 
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
-    event.streams[0]?.getTracks().forEach((track) => remoteStream.addTrack(track));
-    params.onRemoteStream(remoteStream);
+    const incomingTrack = event.track;
+    if (!remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
+      remoteStream.addTrack(incomingTrack);
+    }
+    params.onRemoteStream(new MediaStream(remoteStream.getTracks()));
   };
 
   const callDocRef = doc(collection(db, 'calls'));
@@ -975,6 +1098,7 @@ export async function startLiveWebRtcCall(params: {
     status: 'ringing',
     durationSec: 0,
     offer: { type: offer.type, sdp: offer.sdp },
+    offerSeq,
     createdAt: serverTimestamp(),
     timeLabel: formatCurrentTime(),
     dateLabel: 'Today',
@@ -990,10 +1114,26 @@ export async function startLiveWebRtcCall(params: {
   const unsubCall = onSnapshot(callDocRef, async (snap) => {
     const data = snap.data();
     if (!data) return;
-    if (!pc.currentRemoteDescription && data.answer) {
-      await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+    const remoteAnswerSeq = Number(data.answerSeq ?? 1);
+    if (
+      data.answer &&
+      (!pc.currentRemoteDescription || remoteAnswerSeq > answerSeqHandled)
+    ) {
+      answerSeqHandled = remoteAnswerSeq;
+      await pc.setRemoteDescription(new RTCSessionDescription(data.answer)).catch(() => {});
       await flushIce();
       params.onConnected();
+    } else if (data.offer && Number(data.offerSeq ?? 0) > offerSeq) {
+      // Peer initiated screen-share renegotiation
+      offerSeq = Number(data.offerSeq);
+      await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
+      const ans = await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      answerSeqHandled = offerSeq;
+      await updateDoc(callDocRef, {
+        answer: { type: ans.type, sdp: ans.sdp },
+        answerSeq: offerSeq,
+      }).catch(() => {});
     }
     if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
       params.onRemoteEnded();
@@ -1013,14 +1153,33 @@ export async function startLiveWebRtcCall(params: {
     });
   });
 
+  const screen = attachScreenShareHelpers({
+    pc,
+    callDocRef,
+    localStream,
+    getOfferSeq: () => offerSeq,
+    setOfferSeq: (n) => {
+      offerSeq = n;
+    },
+  });
+
   const cleanup = () => {
+    screen.cleanupScreen();
     unsubCall();
     unsubAnswerIce();
     localStream.getTracks().forEach((t) => t.stop());
     pc.close();
   };
 
-  return { callId, pc, localStream, remoteStream, cleanup };
+  return {
+    callId,
+    pc,
+    localStream,
+    remoteStream,
+    startScreenShare: screen.startScreenShare,
+    stopScreenShare: screen.stopScreenShare,
+    cleanup,
+  };
 }
 
 export async function answerLiveWebRtcCall(params: {
@@ -1036,11 +1195,16 @@ export async function answerLiveWebRtcCall(params: {
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const pendingIce: RTCIceCandidateInit[] = [];
+  let offerSeqHandled = 1;
+  let answerSeq = 1;
 
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
-    event.streams[0]?.getTracks().forEach((track) => remoteStream.addTrack(track));
-    params.onRemoteStream(remoteStream);
+    const incomingTrack = event.track;
+    if (!remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
+      remoteStream.addTrack(incomingTrack);
+    }
+    params.onRemoteStream(new MediaStream(remoteStream.getTracks()));
   };
 
   const callDocRef = doc(db, 'calls', params.incoming.callId);
@@ -1069,13 +1233,30 @@ export async function answerLiveWebRtcCall(params: {
 
   await updateDoc(callDocRef, {
     answer: { type: answer.type, sdp: answer.sdp },
+    answerSeq: 1,
     status: 'connected',
   });
   params.onConnected();
 
-  const unsubCall = onSnapshot(callDocRef, (snap) => {
+  const unsubCall = onSnapshot(callDocRef, async (snap) => {
     const data = snap.data();
     if (!data) return;
+    const remoteOfferSeq = Number(data.offerSeq ?? 1);
+    if (data.offer && remoteOfferSeq > offerSeqHandled) {
+      // Caller started/stopped screen share renegotiation
+      offerSeqHandled = remoteOfferSeq;
+      await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
+      const ans = await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      answerSeq = remoteOfferSeq;
+      await updateDoc(callDocRef, {
+        answer: { type: ans.type, sdp: ans.sdp },
+        answerSeq: remoteOfferSeq,
+      }).catch(() => {});
+    } else if (data.answer && Number(data.answerSeq ?? 0) > answerSeq) {
+      answerSeq = Number(data.answerSeq);
+      await pc.setRemoteDescription(new RTCSessionDescription(data.answer)).catch(() => {});
+    }
     if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
       params.onRemoteEnded();
     }
@@ -1094,14 +1275,33 @@ export async function answerLiveWebRtcCall(params: {
     });
   });
 
+  const screen = attachScreenShareHelpers({
+    pc,
+    callDocRef,
+    localStream,
+    getOfferSeq: () => offerSeqHandled,
+    setOfferSeq: (n) => {
+      offerSeqHandled = n;
+    },
+  });
+
   const cleanup = () => {
+    screen.cleanupScreen();
     unsubCall();
     unsubOfferIce();
     localStream.getTracks().forEach((t) => t.stop());
     pc.close();
   };
 
-  return { callId: params.incoming.callId, pc, localStream, remoteStream, cleanup };
+  return {
+    callId: params.incoming.callId,
+    pc,
+    localStream,
+    remoteStream,
+    startScreenShare: screen.startScreenShare,
+    stopScreenShare: screen.stopScreenShare,
+    cleanup,
+  };
 }
 
 export async function updateCallStatus(
