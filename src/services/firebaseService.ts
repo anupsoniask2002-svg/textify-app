@@ -32,6 +32,12 @@ import {
 } from 'firebase/firestore';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { auth, db, storage } from './firebase';
+import {
+  isNativeAndroid,
+  listenNativeScreenShare,
+  startNativeScreenShare,
+  stopNativeScreenShare,
+} from './notifications';
 import type {
   CallDirection,
   CallRecord,
@@ -51,8 +57,37 @@ const ICE_SERVERS: RTCConfiguration = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun4.l.google.com:19302' },
   ],
 };
+
+// Peer existence cache so sending messages never stalls on a slow/half-open extra getDoc() round-trip
+const activePeerCache = new Set<string>();
+const deletedPeerCache = new Set<string>();
+
+async function ensurePeerNotDeleted(peerUid: string, label: string): Promise<void> {
+  if (deletedPeerCache.has(peerUid)) {
+    throw new Error(`Cannot send ${label} — this account has been deleted.`);
+  }
+  if (activePeerCache.has(peerUid)) return;
+  try {
+    const peerSnap = await Promise.race([
+      getDoc(doc(db, 'users', peerUid)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (peerSnap) {
+      if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
+        deletedPeerCache.add(peerUid);
+        throw new Error(`Cannot send ${label} — this account has been deleted.`);
+      }
+      activePeerCache.add(peerUid);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('deleted')) throw err;
+    // Network timeout on pre-check: let Firestore queue and deliver the message immediately
+  }
+}
 
 /** Max file size stored inline inside a Firestore message doc (free Spark tier, zero card!) */
 export const MAX_INLINE_FILE_BYTES = 700 * 1024;
@@ -405,9 +440,13 @@ export function subscribeUserPresence(
 ): Unsubscribe {
   return onSnapshot(doc(db, 'users', uid), (snap) => {
     if (!snap.exists() || snap.data()?.deleted === true) {
+      deletedPeerCache.add(uid);
+      activePeerCache.delete(uid);
       onUpdate({ online: false, lastSeen: 'Account deleted', deleted: true });
       return;
     }
+    activePeerCache.add(uid);
+    deletedPeerCache.delete(uid);
     const d = snap.data();
     const online = Boolean(d.online);
     const lastMs = d.lastSeen ? toMillis(d.lastSeen) : Date.now();
@@ -684,72 +723,95 @@ export function subscribeChats(
   onUpdate: (chats: ChatThread[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'chats'), where('participants', 'array-contains', myUid));
-  return onSnapshot(
-    q,
-    { includeMetadataChanges: true },
-    (snap) => {
-      const threads: ChatThread[] = snap.docs.map((d) => {
-        const data = d.data();
-        const isGroup = Boolean(data.isGroup);
-        const participants = (data.participants as string[]) ?? [];
-        const profiles = (data.participantProfiles as Record<string, ParticipantProfile>) ?? {};
-        const memberProfiles = participants.map(
-          (uid) =>
-            profiles[uid] ?? {
-              uid,
-              name: uid === myUid ? 'You' : 'Member',
-              handle: `@${uid.slice(0, 6)}`,
-              avatar: '',
-            }
-        );
-        const peerUid = participants.find((p) => p !== myUid) ?? myUid;
-        const peer = profiles[peerUid];
-        const unreadMap = (data.unread as Record<string, number>) ?? {};
-        const typingMap = (data.typing as Record<string, number>) ?? {};
-        const peerTypingAt = isGroup
-          ? Object.entries(typingMap).reduce(
-              (maxTs, [uid, ts]) => (uid !== myUid ? Math.max(maxTs, Number(ts ?? 0)) : maxTs),
-              0
-            )
-          : Number(typingMap[peerUid] ?? 0);
-        const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
-        const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
-        const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
-          ? 'sending'
-          : serverStatus;
+  let cancelled = false;
+  let retryTimer: number | null = null;
+  let innerUnsub: Unsubscribe | null = null;
 
-        return {
-          id: d.id,
-          peerUid: isGroup ? undefined : peerUid,
-          participants,
-          name: (isGroup ? (data.groupName as string) : peer?.name) || (isGroup ? 'Group' : 'Friend'),
-          handle: (isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
-          avatar: isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
-          isGroup,
-          memberCount: participants.length,
-          groupDescription: isGroup ? (data.groupDescription as string) || '' : undefined,
-          admins: isGroup ? ((data.admins as string[]) ?? []) : undefined,
-          memberProfiles: isGroup ? memberProfiles : undefined,
-          createdBy: isGroup ? (data.createdBy as string | undefined) : undefined,
-          online: Boolean(!isGroup && peer?.online),
-          lastSeen: isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
-          unreadCount: Number(unreadMap[myUid] ?? 0),
-          lastMessageText: (data.lastMessageText as string) || '',
-          lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
-          lastMessageSenderId: (data.lastMessageSenderId as string) || '',
-          lastMessageStatus,
-          lastMessageAt: lastMs,
-          peerTypingAt,
-          messages: [],
-        };
-      });
+  const attach = () => {
+    if (cancelled) return;
+    const q = query(collection(db, 'chats'), where('participants', 'array-contains', myUid));
+    innerUnsub = onSnapshot(
+      q,
+      { includeMetadataChanges: true },
+      (snap) => {
+        const threads: ChatThread[] = snap.docs.map((d) => {
+          const data = d.data();
+          const isGroup = Boolean(data.isGroup);
+          const participants = (data.participants as string[]) ?? [];
+          const profiles = (data.participantProfiles as Record<string, ParticipantProfile>) ?? {};
+          const memberProfiles = participants.map(
+            (uid) =>
+              profiles[uid] ?? {
+                uid,
+                name: uid === myUid ? 'You' : 'Member',
+                handle: `@${uid.slice(0, 6)}`,
+                avatar: '',
+              }
+          );
+          const peerUid = participants.find((p) => p !== myUid) ?? myUid;
+          const peer = profiles[peerUid];
+          const unreadMap = (data.unread as Record<string, number>) ?? {};
+          const typingMap = (data.typing as Record<string, number>) ?? {};
+          const peerTypingAt = isGroup
+            ? Object.entries(typingMap).reduce(
+                (maxTs, [uid, ts]) => (uid !== myUid ? Math.max(maxTs, Number(ts ?? 0)) : maxTs),
+                0
+              )
+            : Number(typingMap[peerUid] ?? 0);
+          const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
+          const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
+          const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
+            ? 'sending'
+            : serverStatus;
 
-      threads.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
-      onUpdate(threads);
-    },
-    (err) => onError?.(err)
-  );
+          return {
+            id: d.id,
+            peerUid: isGroup ? undefined : peerUid,
+            participants,
+            name: (isGroup ? (data.groupName as string) : peer?.name) || (isGroup ? 'Group' : 'Friend'),
+            handle: (isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
+            avatar: isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
+            isGroup,
+            memberCount: participants.length,
+            groupDescription: isGroup ? (data.groupDescription as string) || '' : undefined,
+            admins: isGroup ? ((data.admins as string[]) ?? []) : undefined,
+            memberProfiles: isGroup ? memberProfiles : undefined,
+            createdBy: isGroup ? (data.createdBy as string | undefined) : undefined,
+            online: Boolean(!isGroup && peer?.online),
+            lastSeen: isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
+            unreadCount: Number(unreadMap[myUid] ?? 0),
+            lastMessageText: (data.lastMessageText as string) || '',
+            lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
+            lastMessageSenderId: (data.lastMessageSenderId as string) || '',
+            lastMessageStatus,
+            lastMessageAt: lastMs,
+            peerTypingAt,
+            messages: [],
+          };
+        });
+
+        threads.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+        onUpdate(threads);
+      },
+      (err) => {
+        onError?.(err);
+        if (!cancelled && retryTimer === null) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            innerUnsub?.();
+            attach();
+          }, 2500);
+        }
+      }
+    );
+  };
+
+  attach();
+  return () => {
+    cancelled = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    innerUnsub?.();
+  };
 }
 
 export function subscribeMessages(
@@ -827,10 +889,7 @@ export async function sendTextMessage(
   groupParticipants?: string[]
 ): Promise<void> {
   if (!groupParticipants && peerUid) {
-    const peerSnap = await getDoc(doc(db, 'users', peerUid));
-    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
-      throw new Error('Cannot send message — this account has been deleted.');
-    }
+    await ensurePeerNotDeleted(peerUid, 'message');
   }
   await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
@@ -851,10 +910,7 @@ export async function sendStickerMessage(
   groupParticipants?: string[]
 ): Promise<void> {
   if (!groupParticipants && peerUid) {
-    const peerSnap = await getDoc(doc(db, 'users', peerUid));
-    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
-      throw new Error('Cannot send sticker — this account has been deleted.');
-    }
+    await ensurePeerNotDeleted(peerUid, 'sticker');
   }
   await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
@@ -884,10 +940,7 @@ export async function sendFileMessage(
   groupParticipants?: string[]
 ): Promise<{ usedStorage: boolean }> {
   if (!groupParticipants && peerUid) {
-    const peerSnap = await getDoc(doc(db, 'users', peerUid));
-    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
-      throw new Error('Cannot send file — this account has been deleted.');
-    }
+    await ensurePeerNotDeleted(peerUid, 'file');
   }
   const sizeStr =
     file.size >= 1024 * 1024
@@ -1088,10 +1141,12 @@ export interface LiveCallController {
   pc: RTCPeerConnection;
   localStream: MediaStream;
   remoteStream: MediaStream;
-  startScreenShare: () => Promise<MediaStream>;
+  startScreenShare: () => Promise<MediaStream | null>;
   stopScreenShare: () => Promise<void>;
   cleanup: () => void;
 }
+
+const SCREEN_CHUNK_CHARS = 12_000;
 
 function attachScreenShareHelpers(params: {
   pc: RTCPeerConnection;
@@ -1099,11 +1154,101 @@ function attachScreenShareHelpers(params: {
   localStream: MediaStream;
   getOfferSeq: () => number;
   setOfferSeq: (n: number) => void;
+  onRemoteScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenStopped?: () => void;
 }) {
   let screenStream: MediaStream | null = null;
   let originalCamTrack: MediaStreamTrack | null =
     params.localStream.getVideoTracks()[0] ?? null;
   let addedVideoSender: RTCRtpSender | null = null;
+  let screenDc: RTCDataChannel | null = null;
+  let removeNativeListeners: (() => void) | null = null;
+  let nativeSharingActive = false;
+  let frameSeq = 0;
+
+  // Incoming chunk reassembly buffer
+  const recvBuffers = new Map<number, { total: number; parts: string[]; count: number }>();
+
+  const bindDataChannel = (dc: RTCDataChannel) => {
+    screenDc = dc;
+    dc.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as {
+          t?: string;
+          s?: number;
+          i?: number;
+          n?: number;
+          d?: string;
+        };
+        if (msg.t === 'stop') {
+          recvBuffers.clear();
+          params.onRemoteScreenFrame?.(null);
+          return;
+        }
+        if (
+          msg.t === 'f' &&
+          typeof msg.s === 'number' &&
+          typeof msg.i === 'number' &&
+          typeof msg.n === 'number' &&
+          typeof msg.d === 'string'
+        ) {
+          let entry = recvBuffers.get(msg.s);
+          if (!entry) {
+            // Drop stale incomplete frames if we moved ahead
+            if (recvBuffers.size > 2) {
+              const oldest = Math.min(...recvBuffers.keys());
+              recvBuffers.delete(oldest);
+            }
+            entry = { total: msg.n, parts: new Array<string>(msg.n), count: 0 };
+            recvBuffers.set(msg.s, entry);
+          }
+          if (entry.parts[msg.i] === undefined) {
+            entry.parts[msg.i] = msg.d;
+            entry.count += 1;
+          }
+          if (entry.count === entry.total) {
+            const full = entry.parts.join('');
+            recvBuffers.delete(msg.s);
+            params.onRemoteScreenFrame?.(full);
+          }
+        }
+      } catch {
+        // Ignore malformed frame packets
+      }
+    };
+    dc.onclose = () => {
+      recvBuffers.clear();
+      params.onRemoteScreenFrame?.(null);
+    };
+  };
+
+  const sendDataChannelFrame = (dataUrl: string) => {
+    if (!screenDc || screenDc.readyState !== 'open') return;
+    // Skip frame cleanly if send buffer is congested so audio & latency stay snappy
+    if (screenDc.bufferedAmount > 96_000) return;
+    frameSeq += 1;
+    const total = Math.ceil(dataUrl.length / SCREEN_CHUNK_CHARS);
+    for (let i = 0; i < total; i += 1) {
+      const chunk = dataUrl.slice(i * SCREEN_CHUNK_CHARS, (i + 1) * SCREEN_CHUNK_CHARS);
+      try {
+        screenDc.send(JSON.stringify({ t: 'f', s: frameSeq, i, n: total, d: chunk }));
+      } catch {
+        break;
+      }
+    }
+  };
+
+  const sendDataChannelStop = () => {
+    if (screenDc && screenDc.readyState === 'open') {
+      try {
+        screenDc.send(JSON.stringify({ t: 'stop' }));
+      } catch {
+        // Ignore
+      }
+    }
+  };
 
   const renegotiate = async () => {
     const nextSeq = params.getOfferSeq() + 1;
@@ -1116,11 +1261,45 @@ function attachScreenShareHelpers(params: {
     });
   };
 
-  const startScreenShare = async (): Promise<MediaStream> => {
+  const startScreenShare = async (): Promise<MediaStream | null> => {
+    // Path 1: Native Android APK via MediaProjection + Foreground Service -> WebRTC DataChannel
+    if (isNativeAndroid()) {
+      removeNativeListeners?.();
+      removeNativeListeners = await listenNativeScreenShare({
+        onFrame: (dataUrl) => {
+          params.onLocalScreenFrame?.(dataUrl);
+          sendDataChannelFrame(dataUrl);
+        },
+        onStopped: () => {
+          if (nativeSharingActive) {
+            nativeSharingActive = false;
+            sendDataChannelStop();
+            params.onLocalScreenFrame?.(null);
+            params.onLocalScreenStopped?.();
+          }
+          removeNativeListeners?.();
+          removeNativeListeners = null;
+        },
+      });
+      try {
+        const started = await startNativeScreenShare();
+        if (!started) {
+          removeNativeListeners?.();
+          removeNativeListeners = null;
+          throw new Error('Could not start screen sharing.');
+        }
+        nativeSharingActive = true;
+        return null;
+      } catch (err) {
+        removeNativeListeners?.();
+        removeNativeListeners = null;
+        throw err;
+      }
+    }
+
+    // Path 2: Desktop / Chrome web browsers via standard getDisplayMedia video track
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error(
-        'Screen share is not supported inside this Android WebView yet (works in Chrome/web browsers).'
-      );
+      throw new Error('Screen share is unavailable in this browser.');
     }
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: true,
@@ -1145,6 +1324,14 @@ function attachScreenShareHelpers(params: {
   };
 
   const stopScreenShare = async (): Promise<void> => {
+    if (nativeSharingActive || isNativeAndroid()) {
+      nativeSharingActive = false;
+      sendDataChannelStop();
+      params.onLocalScreenFrame?.(null);
+      await stopNativeScreenShare();
+      removeNativeListeners?.();
+      removeNativeListeners = null;
+    }
     if (screenStream) {
       screenStream.getTracks().forEach((t) => t.stop());
       screenStream = null;
@@ -1166,13 +1353,30 @@ function attachScreenShareHelpers(params: {
   };
 
   return {
+    bindDataChannel,
     startScreenShare,
     stopScreenShare,
     cleanupScreen: () => {
+      if (nativeSharingActive) {
+        nativeSharingActive = false;
+        sendDataChannelStop();
+        void stopNativeScreenShare();
+      }
+      removeNativeListeners?.();
+      removeNativeListeners = null;
+      params.onLocalScreenFrame?.(null);
+      params.onRemoteScreenFrame?.(null);
+      recvBuffers.clear();
       if (screenStream) {
         screenStream.getTracks().forEach((t) => t.stop());
         screenStream = null;
       }
+      try {
+        screenDc?.close();
+      } catch {
+        // Ignore
+      }
+      screenDc = null;
     },
   };
 }
@@ -1184,6 +1388,9 @@ export async function startLiveWebRtcCall(params: {
   onRemoteStream: (stream: MediaStream) => void;
   onConnected: () => void;
   onRemoteEnded: () => void;
+  onRemoteScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenStopped?: () => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
     audio: true,
@@ -1194,6 +1401,10 @@ export async function startLiveWebRtcCall(params: {
   const pendingIce: RTCIceCandidateInit[] = [];
   let offerSeq = 1;
   let answerSeqHandled = 0;
+
+  // Create bidirectional P2P DataChannel BEFORE createOffer so both caller and callee
+  // can share their native Android screen over WebRTC with zero database load!
+  const screenDc = pc.createDataChannel('screen', { ordered: true });
 
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
@@ -1209,6 +1420,23 @@ export async function startLiveWebRtcCall(params: {
   const offerCandidatesCol = collection(callDocRef, 'offerCandidates');
   const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
 
+  const screen = attachScreenShareHelpers({
+    pc,
+    callDocRef,
+    localStream,
+    getOfferSeq: () => offerSeq,
+    setOfferSeq: (n) => {
+      offerSeq = n;
+    },
+    onRemoteScreenFrame: params.onRemoteScreenFrame,
+    onLocalScreenFrame: params.onLocalScreenFrame,
+    onLocalScreenStopped: params.onLocalScreenStopped,
+  });
+  screen.bindDataChannel(screenDc);
+  pc.ondatachannel = (ev) => {
+    if (ev.channel.label === 'screen') screen.bindDataChannel(ev.channel);
+  };
+
   pc.onicecandidate = (event) => {
     if (event.candidate) {
       void addDoc(offerCandidatesCol, event.candidate.toJSON());
@@ -1217,6 +1445,18 @@ export async function startLiveWebRtcCall(params: {
 
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
+
+  // Clean up any stale unanswered ringing call docs from this caller to the same callee
+  void getDocs(query(collection(db, 'calls'), where('participants', 'array-contains', params.me.uid)))
+    .then((oldSnap) => {
+      oldSnap.docs.forEach((d) => {
+        const od = d.data();
+        if (od.callerId === params.me.uid && od.calleeId === params.callee.uid && od.status === 'ringing') {
+          void updateDoc(d.ref, { status: 'missed', endedAt: serverTimestamp() }).catch(() => {});
+        }
+      });
+    })
+    .catch(() => {});
 
   await setDoc(callDocRef, {
     callerId: params.me.uid,
@@ -1233,6 +1473,7 @@ export async function startLiveWebRtcCall(params: {
     durationSec: 0,
     offer: { type: offer.type, sdp: offer.sdp },
     offerSeq,
+    callerCreatedAt: Date.now(),
     createdAt: serverTimestamp(),
     timeLabel: formatCurrentTime(),
     dateLabel: 'Today',
@@ -1258,7 +1499,6 @@ export async function startLiveWebRtcCall(params: {
       await flushIce();
       params.onConnected();
     } else if (data.offer && Number(data.offerSeq ?? 0) > offerSeq) {
-      // Peer initiated screen-share renegotiation
       offerSeq = Number(data.offerSeq);
       await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
       const ans = await pc.createAnswer();
@@ -1287,16 +1527,6 @@ export async function startLiveWebRtcCall(params: {
     });
   });
 
-  const screen = attachScreenShareHelpers({
-    pc,
-    callDocRef,
-    localStream,
-    getOfferSeq: () => offerSeq,
-    setOfferSeq: (n) => {
-      offerSeq = n;
-    },
-  });
-
   const cleanup = () => {
     screen.cleanupScreen();
     unsubCall();
@@ -1321,6 +1551,9 @@ export async function answerLiveWebRtcCall(params: {
   onRemoteStream: (stream: MediaStream) => void;
   onConnected: () => void;
   onRemoteEnded: () => void;
+  onRemoteScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenFrame?: (dataUrl: string | null) => void;
+  onLocalScreenStopped?: () => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
     audio: true,
@@ -1344,6 +1577,25 @@ export async function answerLiveWebRtcCall(params: {
   const callDocRef = doc(db, 'calls', params.incoming.callId);
   const offerCandidatesCol = collection(callDocRef, 'offerCandidates');
   const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
+
+  const screen = attachScreenShareHelpers({
+    pc,
+    callDocRef,
+    localStream,
+    getOfferSeq: () => offerSeqHandled,
+    setOfferSeq: (n) => {
+      offerSeqHandled = n;
+    },
+    onRemoteScreenFrame: params.onRemoteScreenFrame,
+    onLocalScreenFrame: params.onLocalScreenFrame,
+    onLocalScreenStopped: params.onLocalScreenStopped,
+  });
+
+  pc.ondatachannel = (ev) => {
+    if (ev.channel.label === 'screen') {
+      screen.bindDataChannel(ev.channel);
+    }
+  };
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
@@ -1377,7 +1629,6 @@ export async function answerLiveWebRtcCall(params: {
     if (!data) return;
     const remoteOfferSeq = Number(data.offerSeq ?? 1);
     if (data.offer && remoteOfferSeq > offerSeqHandled) {
-      // Caller started/stopped screen share renegotiation
       offerSeqHandled = remoteOfferSeq;
       await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
       const ans = await pc.createAnswer();
@@ -1407,16 +1658,6 @@ export async function answerLiveWebRtcCall(params: {
         }
       }
     });
-  });
-
-  const screen = attachScreenShareHelpers({
-    pc,
-    callDocRef,
-    localStream,
-    getOfferSeq: () => offerSeqHandled,
-    setOfferSeq: (n) => {
-      offerSeqHandled = n;
-    },
   });
 
   const cleanup = () => {
@@ -1456,41 +1697,68 @@ export function subscribeIncomingCalls(
   onError?: (err: Error) => void
 ): Unsubscribe {
   // MUST filter by `participants` array-contains so Firestore security rules allow the list query!
-  // Filtering calleeId/status/freshness client-side avoids composite indexes and ignores stale calls.
-  const q = query(collection(db, 'calls'), where('participants', 'array-contains', myUid));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const now = Date.now();
-      const ringing = snap.docs
-        .map((d) => ({ id: d.id, data: d.data(), ms: toMillis(d.data().createdAt) }))
-        .filter(
-          (x) =>
-            x.data.calleeId === myUid &&
-            x.data.status === 'ringing' &&
-            now - x.ms < 90_000
-        )
-        .sort((a, b) => b.ms - a.ms);
+  // 5-minute freshness window avoids silently dropping calls when two phones' clocks differ slightly.
+  let cancelled = false;
+  let retryTimer: number | null = null;
+  let innerUnsub: Unsubscribe | null = null;
 
-      if (ringing.length === 0) {
-        onIncoming(null);
-        return;
+  const attach = () => {
+    if (cancelled) return;
+    const q = query(collection(db, 'calls'), where('participants', 'array-contains', myUid));
+    innerUnsub = onSnapshot(
+      q,
+      (snap) => {
+        const now = Date.now();
+        const ringing = snap.docs
+          .map((d) => ({
+            id: d.id,
+            data: d.data(),
+            ms: toMillis(d.data().createdAt || d.data().callerCreatedAt),
+          }))
+          .filter(
+            (x) =>
+              x.data.calleeId === myUid &&
+              x.data.status === 'ringing' &&
+              now - x.ms < 300_000
+          )
+          .sort((a, b) => b.ms - a.ms);
+
+        if (ringing.length === 0) {
+          onIncoming(null);
+          return;
+        }
+        const { id, data } = ringing[0];
+        onIncoming({
+          callId: id,
+          callerId: data.callerId as string,
+          callerName: (data.callerName as string) || 'Friend',
+          callerHandle: (data.callerHandle as string) || '@friend',
+          callerAvatar: (data.callerAvatar as string) || '',
+          calleeId: data.calleeId as string,
+          type: (data.type as CallType) || 'voice',
+          status: (data.status as string) || 'ringing',
+          offer: data.offer as RTCSessionDescriptionInit | undefined,
+        });
+      },
+      (err) => {
+        onError?.(err);
+        if (!cancelled && retryTimer === null) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            innerUnsub?.();
+            attach();
+          }, 2500);
+        }
       }
-      const { id, data } = ringing[0];
-      onIncoming({
-        callId: id,
-        callerId: data.callerId as string,
-        callerName: (data.callerName as string) || 'Friend',
-        callerHandle: (data.callerHandle as string) || '@friend',
-        callerAvatar: (data.callerAvatar as string) || '',
-        calleeId: data.calleeId as string,
-        type: (data.type as CallType) || 'voice',
-        status: (data.status as string) || 'ringing',
-        offer: data.offer as RTCSessionDescriptionInit | undefined,
-      });
-    },
-    (err) => onError?.(err)
-  );
+    );
+  };
+
+  attach();
+  return () => {
+    cancelled = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    innerUnsub?.();
+  };
 }
 
 export function subscribeCallHistory(
