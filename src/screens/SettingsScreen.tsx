@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
   ChevronRight,
+  Copy,
   Database,
   Globe,
   HelpCircle,
   Info,
   Lock,
   LogOut,
+  Mail,
   MessageSquareText,
   MonitorSmartphone,
   Palette,
@@ -23,7 +25,9 @@ import type { AppSettings, FontSizeMode, ThemeMode, UserProfile } from '../types
 import { APP_VERSION } from '../data/seed';
 import { formatBytes, getLocalStorageUsageBytes } from '../services/storage';
 import {
+  SUPPORT_EMAIL,
   isSystemNotificationsEnabled,
+  openSupportEmail,
   requestSystemNotificationPermission,
   showSystemNotification,
 } from '../services/notifications';
@@ -113,6 +117,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [confirmDeleteAcc, setConfirmDeleteAcc] = useState(false);
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
+  const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
+
+  const refreshNotifStatus = useCallback(() => {
+    void isSystemNotificationsEnabled().then(setSysNotifEnabled);
+  }, []);
+
+  useEffect(() => {
+    refreshNotifStatus();
+    const onVis = () => {
+      if (!document.hidden) refreshNotifStatus();
+    };
+    window.__textifyResume = refreshNotifStatus;
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      if (window.__textifyResume === refreshNotifStatus) {
+        delete window.__textifyResume;
+      }
+    };
+  }, [refreshNotifStatus]);
+
+  useEffect(() => {
+    if (sheet === 'notifications') refreshNotifStatus();
+  }, [sheet, refreshNotifStatus]);
 
   const items: {
     id: Exclude<SettingSheetId, null>;
@@ -345,7 +373,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
         );
       case 'notifications': {
-        const sysEnabled = isSystemNotificationsEnabled();
         return (
           <div className="space-y-3">
             <div className="divide-y divide-[var(--border-subtle)]">
@@ -375,15 +402,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   System notifications
                 </div>
                 <div className="text-[12px] text-[var(--ink-secondary)]">
-                  {sysEnabled ? 'Allowed on this device' : 'Blocked — tap Enable to allow'}
+                  {sysNotifEnabled ? 'Allowed on this device' : 'Off — tap Enable to allow'}
                 </div>
               </div>
-              {!sysEnabled ? (
+              {!sysNotifEnabled ? (
                 <button
                   type="button"
                   onClick={() => {
-                    requestSystemNotificationPermission();
-                    onToast('Grant notification permission if prompted');
+                    void requestSystemNotificationPermission().then(() => {
+                      window.setTimeout(refreshNotifStatus, 800);
+                      window.setTimeout(refreshNotifStatus, 2000);
+                    });
+                    onToast('Enable notifications when prompted');
                   }}
                   className="rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-bold text-white pressable"
                 >
@@ -393,11 +423,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    showSystemNotification({
+                    void showSystemNotification({
                       title: 'Textify test notification',
-                      body: 'Message alerts are working!',
+                      body: 'Message & call alerts are working!',
+                      sound: settings.messageSounds,
+                      vibrate: settings.vibration,
+                    }).then((res) => {
+                      if (res.shown) {
+                        onToast('Test notification sent!');
+                      } else {
+                        onToast(`Could not show alert (${res.reason || 'check Android Settings'})`);
+                        refreshNotifStatus();
+                      }
                     });
-                    onToast('Test notification sent');
                   }}
                   className="rounded-full bg-[var(--bg-peach)] px-3.5 py-1.5 text-[12px] font-bold text-[var(--ink-brand)] pressable"
                 >
@@ -407,7 +445,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
 
             <p className="text-[12px] text-[var(--ink-muted)] leading-snug">
-              Alerts appear instantly while Textify is open or running in the background. Note: waking a fully force-closed app requires Firebase Blaze / FCM push server.
+              Message sounds and vibration toggles apply to both in-app chimes and Android alerts. Keep Textify running in the background for live notifications.
             </p>
           </div>
         );
@@ -516,17 +554,61 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       case 'help':
         return (
           <div className="space-y-3 text-[13.5px] text-[var(--ink-secondary)]">
+            <div className="rounded-2xl bg-[var(--bg-card)] p-4 space-y-3">
+              <div className="flex items-start gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-peach)] text-[var(--ink-brand)]">
+                  <Mail size={19} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[15px] font-bold text-[var(--ink-primary)]">
+                    Contact Support
+                  </div>
+                  <p className="text-[12.5px] text-[var(--ink-secondary)] mt-0.5">
+                    Found a bug or need help? Tap below to open Gmail and send us the issue.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void openSupportEmail(
+                      'Textify Support / Bug Report',
+                      `Hi Anup,\n\nI'm experiencing an issue in Textify (v${APP_VERSION}):\n\n`
+                    ).then((ok) => {
+                      if (!ok) onToast('Could not open email app');
+                    });
+                  }}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-3.5 py-2.5 text-[13.5px] font-bold text-white shadow-sm pressable"
+                >
+                  <Mail size={15} />
+                  <span className="truncate">{SUPPORT_EMAIL}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(SUPPORT_EMAIL).catch(() => {});
+                    onToast('Email copied!');
+                  }}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-peach)] text-[var(--ink-brand)] pressable"
+                  aria-label="Copy support email"
+                >
+                  <Copy size={16} />
+                </button>
+              </div>
+            </div>
+
             <div className="rounded-2xl bg-[var(--bg-card)] p-4">
-              <div className="font-bold text-[var(--ink-primary)]">Is Firebase connected?</div>
+              <div className="font-bold text-[var(--ink-primary)]">How do I add friends?</div>
               <p className="mt-1">
-                Yes — connected to <code className="font-semibold text-[var(--ink-brand)]">textify-9ba00</code>{' '}
-                (Mumbai <code className="font-semibold text-[var(--ink-brand)]">asia-south1</code>) with Auth, Firestore, WebRTC calling, QR friends, stickers, and inline file sending (≤ 700 KB free).
+                Tap the QR icon on the Home screen to show your code, scan a friend's QR, or search by @username or email.
               </p>
             </div>
             <div className="rounded-2xl bg-[var(--bg-card)] p-4">
-              <div className="font-bold text-[var(--ink-primary)]">How do calls work?</div>
+              <div className="font-bold text-[var(--ink-primary)]">Calls or notifications not working?</div>
               <p className="mt-1">
-                Voice and video calls connect directly peer-to-peer via WebRTC with Firestore signaling (works on Wi-Fi &amp; mobile data).
+                Check Settings → Notifications to allow alerts, and make sure both phones grant Camera &amp; Microphone permissions and stay online.
               </p>
             </div>
           </div>
