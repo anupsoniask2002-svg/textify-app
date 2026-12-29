@@ -114,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.3 with APK & AAB
+      - name: Publish GitHub Release v1.0.4 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.3
-          name: Textify v1.0.3
-          body: "Textify v1.0.3 — Fast QR scanner (native BarcodeDetector + lightweight camera + instant stop + Friend Profile preview before adding), snappy 650ms splash screen, Friend Profile sheet with Remove friend & delete chat, live message & call notifications (in-app banner + sound + Android heads-up notifications via TextifyNative), and branded auth-action.html password-reset/verification page template."
+          tag_name: v1.0.4
+          name: Textify v1.0.4
+          body: "Textify v1.0.4 — Fixed incoming calls (Firestore participants rule query fix + 45s timeout), fixed Android notifications (proper Capacitor TextifyNativePlugin registered before WebView loads + ColorOS monochrome vector icon + toggle-aware channels), real-time typing... indicator in Chat & Home, and Help & Support single-click Gmail button (anupsoni.in@gmail.com)."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

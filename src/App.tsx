@@ -22,6 +22,7 @@ import {
   sendFileMessage,
   sendStickerMessage,
   sendTextMessage,
+  setChatTyping,
   setUserPresence,
   signUpWithEmail,
   startLiveWebRtcCall,
@@ -106,6 +107,7 @@ export const App: React.FC = () => {
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [friendProfileChatId, setFriendProfileChatId] = useState<string | null>(null);
   const [msgBanner, setMsgBanner] = useState<MessageBannerData | null>(null);
+  const [typingNowMs, setTypingNowMs] = useState<number>(() => Date.now());
   const [toast, setToast] = useState<string | null>(null);
 
   // Refs to keep Firestore listeners stable without missing or duplicating notifications
@@ -329,11 +331,13 @@ export const App: React.FC = () => {
                 avatar: c.avatar,
               });
             }
-            showSystemNotification({
+            void showSystemNotification({
               title: c.name,
               body: lastText,
               chatId: c.id,
               isCall: false,
+              sound: cur.messageSounds,
+              vibrate: cur.vibration,
             });
           }
 
@@ -344,31 +348,35 @@ export const App: React.FC = () => {
       (err) => showToast(`Chat sync error: ${err.message}`)
     );
     const unsubCalls = subscribeCallHistory(profile.uid, setCalls);
-    const unsubIncoming = subscribeIncomingCalls(profile.uid, (inc) => {
-      if (!inc) {
-        setIncomingCall(null);
-        return;
-      }
-      if (blockedIdsRef.current.includes(inc.callerId)) {
-        void updateCallStatus(inc.callId, 'declined', 0);
-        return;
-      }
-      const curCall = activeCallRef.current;
-      if (curCall && inc.callId === curCall.callId) return;
-      const cur = settingsRef.current;
-      if (cur.callAlerts) {
-        playMessageChime(cur.messageSounds);
-        triggerHaptic(cur.vibration, [180, 100, 180]);
-        setIncomingCall(inc);
-        if (document.hidden) {
-          showSystemNotification({
+    const unsubIncoming = subscribeIncomingCalls(
+      profile.uid,
+      (inc) => {
+        if (!inc) {
+          setIncomingCall(null);
+          return;
+        }
+        if (blockedIdsRef.current.includes(inc.callerId)) {
+          void updateCallStatus(inc.callId, 'declined', 0);
+          return;
+        }
+        const curCall = activeCallRef.current;
+        if (curCall && inc.callId === curCall.callId) return;
+        const cur = settingsRef.current;
+        if (cur.callAlerts) {
+          playMessageChime(cur.messageSounds);
+          triggerHaptic(cur.vibration, [180, 100, 180]);
+          setIncomingCall(inc);
+          void showSystemNotification({
             title: `Incoming ${inc.type} call`,
             body: `${inc.callerName} is calling you…`,
             isCall: true,
+            sound: cur.messageSounds,
+            vibrate: cur.vibration,
           });
         }
-      }
-    });
+      },
+      (err) => showToast(`Call sync error: ${err.message}`)
+    );
     return () => {
       unsubChats();
       unsubCalls();
@@ -416,6 +424,39 @@ export const App: React.FC = () => {
     const unsub = subscribeUserPresence(activePeerUid, setPeerPresence);
     return () => unsub();
   }, [activePeerUid, emailVerified]);
+
+  // Tick typing clock only when someone recently typed so "typing..." clears cleanly after 5.5s
+  const hasRecentTyping = chats.some(
+    (c) => Boolean(c.peerTypingAt && Date.now() - c.peerTypingAt < 6500)
+  );
+  useEffect(() => {
+    if (!hasRecentTyping) return;
+    setTypingNowMs(Date.now());
+    const id = window.setInterval(() => setTypingNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasRecentTyping]);
+
+  // Auto-end unanswered outgoing calls after 45s so they don't hang on "Calling…" forever
+  useEffect(() => {
+    if (!activeCall || activeCall.direction !== 'outgoing' || activeCall.phase !== 'ringing') return;
+    const callId = activeCall.callId;
+    const contactName = activeCall.contactName;
+    const id = window.setTimeout(() => {
+      if (
+        activeCallRef.current &&
+        activeCallRef.current.callId === callId &&
+        activeCallRef.current.phase === 'ringing'
+      ) {
+        cleanupCallMedia();
+        setActiveCall(null);
+        if (!callId.startsWith('starting-')) {
+          void updateCallStatus(callId, 'missed', 0);
+        }
+        showToast(`${contactName} didn't answer`);
+      }
+    }, 45_000);
+    return () => window.clearTimeout(id);
+  }, [activeCall?.callId, activeCall?.direction, activeCall?.phase]);
 
   // Live call duration timer
   useEffect(() => {
@@ -596,8 +637,9 @@ export const App: React.FC = () => {
       if (chatId) void handleOpenChat(chatId);
     };
     if (profile && emailVerified) {
-      const pending = consumePendingNotificationChatId();
-      if (pending) void handleOpenChat(pending);
+      void consumePendingNotificationChatId().then((pending) => {
+        if (pending) void handleOpenChat(pending);
+      });
     }
     return () => {
       delete window.__textifyOpenChat;
@@ -749,6 +791,7 @@ export const App: React.FC = () => {
               chats.forEach((c) => void markChatRead(c.id, profile.uid, settings.readReceipts));
               showToast('All chats marked read');
             }}
+            typingNowMs={typingNowMs}
             hasMiniCallBar={showMiniBar}
           />
         )}
@@ -838,6 +881,12 @@ export const App: React.FC = () => {
               }
             }}
             onViewProfile={() => setFriendProfileChatId(activeChat.id)}
+            onTypingChange={(chatId, isTyping) => {
+              void setChatTyping(chatId, profile.uid, isTyping);
+            }}
+            peerTyping={Boolean(
+              activeChat.peerTypingAt && typingNowMs - activeChat.peerTypingAt < 5500
+            )}
             onToast={showToast}
             hasMiniCallBar={showMiniBar}
           />
