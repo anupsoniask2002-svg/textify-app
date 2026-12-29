@@ -25,6 +25,8 @@ interface CallScreenProps {
   contacts: ChatThread[];
   localStream?: MediaStream | null;
   remoteStream?: MediaStream | null;
+  remoteScreenFrame?: string | null;
+  localScreenPreview?: string | null;
   onMinimize: () => void;
   onToggleSpeaker: () => void;
   onToggleMute: () => void;
@@ -40,6 +42,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   contacts,
   localStream,
   remoteStream,
+  remoteScreenFrame = null,
+  localScreenPreview = null,
   onMinimize,
   onToggleSpeaker,
   onToggleMute,
@@ -57,7 +61,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
 
   const hasRemoteVideo = Boolean(remoteStream?.getVideoTracks().some((t) => t.readyState === 'live'));
-  const isVideoLayout = call.type === 'video' || hasRemoteVideo || Boolean(call.screenSharing);
+  const isVideoLayout =
+    call.type === 'video' ||
+    hasRemoteVideo ||
+    Boolean(remoteScreenFrame) ||
+    Boolean(call.screenSharing);
 
   useEffect(() => {
     if (localVideoRef.current && localStream) {
@@ -100,8 +108,34 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           ref={remoteVideoRef}
           autoPlay
           playsInline
-          className="absolute inset-0 w-full h-full object-cover z-0"
+          className={`absolute inset-0 w-full h-full object-cover z-0 ${remoteScreenFrame ? 'opacity-0' : ''}`}
         />
+
+        {/* Remote live screen share received over WebRTC DataChannel (native Android APK!) */}
+        {remoteScreenFrame && (
+          <img
+            src={remoteScreenFrame}
+            alt={`${call.contactName}'s shared screen`}
+            className="absolute inset-0 w-full h-full object-contain bg-black z-10"
+          />
+        )}
+
+        {/* Local screen share status when sender is sharing (Voice or Video call) */}
+        {call.screenSharing && !remoteScreenFrame && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#18120E] px-6 text-center gap-3">
+            {localScreenPreview && (
+              <img
+                src={localScreenPreview}
+                alt="Your shared screen preview"
+                className="max-h-[54vh] w-auto rounded-2xl ring-2 ring-[var(--accent)] shadow-2xl object-contain bg-black"
+              />
+            )}
+            <span className="inline-flex items-center gap-2 rounded-full bg-[var(--accent)]/20 px-4 py-1.5 text-[13px] font-bold text-[#FBC58E] ring-1 ring-[var(--accent)]/40">
+              <MonitorUp size={15} />
+              You&apos;re sharing your screen
+            </span>
+          </div>
+        )}
 
         {/* Compact Local PiP tucked cleanly in corner */}
         {call.type === 'video' && localStream && call.cameraOn && (
@@ -144,11 +178,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 size={11}
                 className={call.phase === 'ringing' ? 'text-[var(--accent)]' : 'text-[var(--online)]'}
               />
-              {call.screenSharing
-                ? 'Sharing screen'
-                : call.phase === 'ringing'
-                  ? 'Calling…'
-                  : formatDurationCallClock(call.elapsedSec)}
+              {remoteScreenFrame
+                ? `${call.contactName}'s screen`
+                : call.screenSharing
+                  ? 'Sharing screen'
+                  : call.phase === 'ringing'
+                    ? 'Calling…'
+                    : formatDurationCallClock(call.elapsedSec)}
             </span>
           </div>
 
