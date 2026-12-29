@@ -83,6 +83,18 @@ if "TextifyMessagingService" not in txt:
         '            </intent-filter>\n'
         '        </service>\n'
     )
+if "IncomingCallActivity" not in txt:
+    app_components_block += (
+        '        <activity\n'
+        '            android:name=".IncomingCallActivity"\n'
+        '            android:exported="false"\n'
+        '            android:launchMode="singleTop"\n'
+        '            android:excludeFromRecents="true"\n'
+        '            android:showWhenLocked="true"\n'
+        '            android:turnScreenOn="true"\n'
+        '            android:configChanges="orientation|screenSize|keyboardHidden"\n'
+        '            android:theme="@style/AppTheme.NoActionBar" />\n'
+    )
 if "com.google.firebase.messaging.default_notification_icon" not in txt:
     app_components_block += (
         '        <meta-data\n'
@@ -858,13 +870,29 @@ public class TextifyMessagingService extends FirebaseMessagingService {
             if (tsMs > 0 && (System.currentTimeMillis() - tsMs) > 90_000L) return;
             // When app is visible, IncomingCallModal handles ringing in-app without duplicate shade alert
             if (MainActivity.isForeground) return;
+            if (!callId.isEmpty() && callId.equals(IncomingCallActivity.activeCallId)) return;
+
+            String callerName = safe(data.get("callerName"));
+            if (callerName.isEmpty()) {
+                callerName = body.replace(" is calling you…", "").replace(" is calling you...", "").trim();
+            }
+            if (callerName.isEmpty()) callerName = "Friend";
+            String callerHandle = safe(data.get("callerHandle"));
+            if (callerHandle.isEmpty()) callerHandle = "@friend";
+            String rawType = safe(data.get("callType"));
+            String callType = ("video".equalsIgnoreCase(rawType) || title.toLowerCase(Locale.US).contains("video"))
+                ? "video"
+                : "voice";
             String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(tsMs));
-            TextifyNativePlugin.showNativeNotification(
+            TextifyNativePlugin.showIncomingCallNotification(
                 this,
-                title.isEmpty() ? "Incoming call" : title,
-                body.isEmpty() ? "Someone is calling you…" : body,
-                "",
-                true,
+                callId,
+                senderId,
+                callerName,
+                callerHandle,
+                callType,
+                title.isEmpty() ? ("Incoming " + callType + " call") : title,
+                body.isEmpty() ? (callerName + " is calling you…") : body,
                 sound,
                 vibrate,
                 dedupKey
@@ -947,13 +975,494 @@ public class TextifyMessagingService extends FirebaseMessagingService {
 """
 )
 
-# 7. Official Capacitor Plugin registered BEFORE super.onCreate() — FCM token, prefs, dedup & screen share
+# 6b. Pure native IncomingCallActivity: appears FIRST over lockscreen / before Splash & Home!
+incoming_call_java = Path("android/app/src/main/java/com/textify/app/IncomingCallActivity.java")
+incoming_call_java.write_text(
+    """package com.textify.app;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.net.URLEncoder;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONObject;
+
+public class IncomingCallActivity extends Activity {
+    static volatile String activeCallId = "";
+
+    private String callId = "";
+    private String callerId = "";
+    private String callerName = "Friend";
+    private String callerHandle = "@friend";
+    private String callType = "voice";
+
+    private MediaPlayer ringPlayer;
+    private Vibrator vibrator;
+    private ScheduledExecutorService poller;
+    private volatile boolean handled = false;
+    private TextView nameView;
+    private TextView initialView;
+    private TextView subtitleView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+        } else {
+            getWindow().addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            );
+        }
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            getWindow().setStatusBarColor(0xFFFFFBF6);
+            getWindow().setNavigationBarColor(0xFFFFFBF6);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+
+        readCallExtras(getIntent());
+        activeCallId = callId;
+        buildUi();
+        startRinging();
+        startStatusPolling();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        readCallExtras(intent);
+        activeCallId = callId;
+        refreshUi();
+    }
+
+    private void readCallExtras(Intent intent) {
+        if (intent == null) return;
+        callId = safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALL_ID));
+        callerId = safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_ID));
+        String n = safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_NAME));
+        callerName = n.isEmpty() ? "Friend" : n;
+        String h = safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_HANDLE));
+        callerHandle = h.isEmpty() ? "@friend" : h;
+        callType = "video".equalsIgnoreCase(safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALL_TYPE)))
+            ? "video"
+            : "voice";
+    }
+
+    private int dp(float v) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()
+        ));
+    }
+
+    private String initialsOf(String name) {
+        String trimmed = name == null ? "" : name.trim();
+        if (trimmed.isEmpty()) return "T";
+        String[] parts = trimmed.split("\\\\s+");
+        if (parts.length >= 2) {
+            return ("" + parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+        }
+        return trimmed.substring(0, Math.min(2, trimmed.length())).toUpperCase();
+    }
+
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFFFFFBF6);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setPadding(dp(24), dp(52), dp(24), dp(56));
+
+        // Brand badge
+        TextView brand = new TextView(this);
+        brand.setText("Textify");
+        brand.setTextColor(0xFF501B00);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setLetterSpacing(-0.02f);
+        root.addView(brand);
+
+        // Top spacer
+        View topSpacer = new View(this);
+        root.addView(topSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
+
+        // Halo + Orange ring + Initial circle
+        FrameLayout haloFrame = new FrameLayout(this);
+        GradientDrawable halo = new GradientDrawable();
+        halo.setShape(GradientDrawable.OVAL);
+        halo.setColor(0xFFFBDAB7);
+        haloFrame.setBackground(halo);
+        FrameLayout.LayoutParams ringLp = new FrameLayout.LayoutParams(dp(156), dp(156), Gravity.CENTER);
+
+        GradientDrawable ring = new GradientDrawable();
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setColor(0xFFFCEBD8);
+        ring.setStroke(dp(4), 0xFFEF8826);
+
+        initialView = new TextView(this);
+        initialView.setBackground(ring);
+        initialView.setGravity(Gravity.CENTER);
+        initialView.setTextColor(0xFF501B00);
+        initialView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
+        initialView.setTypeface(Typeface.DEFAULT_BOLD);
+        haloFrame.addView(initialView, ringLp);
+
+        LinearLayout.LayoutParams haloLp = new LinearLayout.LayoutParams(dp(188), dp(188));
+        haloLp.gravity = Gravity.CENTER_HORIZONTAL;
+        root.addView(haloFrame, haloLp);
+
+        nameView = new TextView(this);
+        nameView.setTextColor(0xFF501B00);
+        nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        nameView.setTypeface(Typeface.DEFAULT_BOLD);
+        nameView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        nameLp.topMargin = dp(24);
+        root.addView(nameView, nameLp);
+
+        subtitleView = new TextView(this);
+        subtitleView.setTextColor(0xFF68594F);
+        subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        subtitleView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        subLp.topMargin = dp(6);
+        root.addView(subtitleView, subLp);
+
+        // Bottom spacer
+        View botSpacer = new View(this);
+        root.addView(botSpacer, new LinearLayout.LayoutParams(1, 0, 1.1f));
+
+        // Decline & Answer row
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER);
+
+        actions.addView(buildActionColumn(0xFFEB522A, "Decline", true, v -> handleDecline()));
+        View gap = new View(this);
+        actions.addView(gap, new LinearLayout.LayoutParams(dp(64), 1));
+        actions.addView(buildActionColumn(0xFF24B452, "Answer", false, v -> handleAnswer()));
+
+        root.addView(actions);
+        refreshUi();
+        setContentView(root);
+    }
+
+    private void refreshUi() {
+        if (initialView != null) initialView.setText(initialsOf(callerName));
+        if (nameView != null) nameView.setText(callerName);
+        if (subtitleView != null) {
+            subtitleView.setText("video".equals(callType) ? "Incoming Video Call…" : "Incoming Voice Call…");
+        }
+    }
+
+    private LinearLayout buildActionColumn(int bgColor, String label, boolean declineIcon, View.OnClickListener click) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout btn = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(bgColor);
+        btn.setBackground(bg);
+        btn.setElevation(dp(6));
+        btn.setContentDescription(label);
+        btn.setOnClickListener(click);
+
+        View glyph = new CallGlyphView(this, declineIcon);
+        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER);
+        btn.addView(glyph, glp);
+
+        col.addView(btn, new LinearLayout.LayoutParams(dp(70), dp(70)));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(0xFF24160E);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        tlp.topMargin = dp(8);
+        col.addView(tv, tlp);
+        return col;
+    }
+
+    private void startRinging() {
+        SharedPreferences prefs = getSharedPreferences(TextifyNativePlugin.PREFS, MODE_PRIVATE);
+        boolean sound = prefs.getBoolean("sound", true);
+        boolean vibrate = prefs.getBoolean("vibrate", true);
+
+        if (sound) {
+            try {
+                Uri ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (ringUri != null) {
+                    ringPlayer = new MediaPlayer();
+                    ringPlayer.setAudioAttributes(
+                        new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    );
+                    ringPlayer.setDataSource(this, ringUri);
+                    ringPlayer.setLooping(true);
+                    ringPlayer.prepare();
+                    ringPlayer.start();
+                }
+            } catch (Exception ignored) {
+                ringPlayer = null;
+            }
+        }
+
+        if (vibrate) {
+            try {
+                vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator != null && vibrator.hasVibrator()) {
+                    long[] pattern = new long[] { 0, 650, 450 };
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                    } else {
+                        vibrator.vibrate(pattern, 0);
+                    }
+                }
+            } catch (Exception ignored) {
+                vibrator = null;
+            }
+        }
+    }
+
+    private void stopRinging() {
+        try {
+            if (ringPlayer != null) {
+                if (ringPlayer.isPlaying()) ringPlayer.stop();
+                ringPlayer.release();
+                ringPlayer = null;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (vibrator != null) {
+                vibrator.cancel();
+                vibrator = null;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void startStatusPolling() {
+        if (callId.isEmpty()) return;
+        poller = Executors.newSingleThreadScheduledExecutor();
+        poller.scheduleAtFixedRate(() -> {
+            if (handled) return;
+            try {
+                SharedPreferences prefs = getSharedPreferences(TextifyNativePlugin.PREFS, MODE_PRIVATE);
+                String refreshToken = prefs.getString("refreshToken", "");
+                String apiKey = prefs.getString("apiKey", "");
+                String projectId = prefs.getString("projectId", "");
+                if (refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) return;
+
+                String idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, false);
+                if (idToken == null || idToken.isEmpty()) return;
+
+                String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
+                    + "/databases/(default)/documents/calls/" + URLEncoder.encode(callId, "UTF-8");
+                DeliveredReceiptWorker.RestResponse res = DeliveredReceiptWorker.httpGet(endpoint, idToken);
+                if (res.code == 401) {
+                    idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, true);
+                    if (idToken != null && !idToken.isEmpty()) {
+                        res = DeliveredReceiptWorker.httpGet(endpoint, idToken);
+                    }
+                }
+                if (res.code == 200) {
+                    JSONObject fields = new JSONObject(res.body).optJSONObject("fields");
+                    String status = DeliveredReceiptWorker.readString(fields != null ? fields : new JSONObject(), "status");
+                    if (!status.isEmpty() && !"ringing".equals(status)) {
+                        runOnUiThread(() -> closeSilently(true));
+                    }
+                } else if (res.code == 404) {
+                    runOnUiThread(() -> closeSilently(true));
+                }
+            } catch (Exception ignored) {}
+        }, 2000L, 2000L, TimeUnit.MILLISECONDS);
+    }
+
+    private void stopPolling() {
+        if (poller != null) {
+            poller.shutdownNow();
+            poller = null;
+        }
+    }
+
+    private void closeSilently(boolean cancelNotif) {
+        if (handled) return;
+        handled = true;
+        stopPolling();
+        stopRinging();
+        if (cancelNotif) {
+            TextifyNativePlugin.cancelCallNotificationStatic(this);
+        }
+        if (callId.equals(activeCallId)) activeCallId = "";
+        finish();
+    }
+
+    private void handleDecline() {
+        if (handled) return;
+        handled = true;
+        stopPolling();
+        stopRinging();
+        TextifyNativePlugin.cancelCallNotificationStatic(this);
+        if (callId.equals(activeCallId)) activeCallId = "";
+
+        final String targetCallId = callId;
+        if (!targetCallId.isEmpty()) {
+            final Context appCtx = getApplicationContext();
+            new Thread(() -> {
+                try {
+                    SharedPreferences prefs = appCtx.getSharedPreferences(TextifyNativePlugin.PREFS, MODE_PRIVATE);
+                    String refreshToken = prefs.getString("refreshToken", "");
+                    String apiKey = prefs.getString("apiKey", "");
+                    String projectId = prefs.getString("projectId", "");
+                    if (refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) return;
+                    String idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, false);
+                    if (idToken == null || idToken.isEmpty()) return;
+                    String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
+                        + "/databases/(default)/documents/calls/" + URLEncoder.encode(targetCallId, "UTF-8")
+                        + "?updateMask.fieldPaths=status&updateMask.fieldPaths=durationSec";
+                    JSONObject payload = new JSONObject().put("fields", new JSONObject()
+                        .put("status", new JSONObject().put("stringValue", "declined"))
+                        .put("durationSec", new JSONObject().put("integerValue", "0")));
+                    int code = DeliveredReceiptWorker.httpPatch(endpoint, idToken, payload);
+                    if (code == 401) {
+                        idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, true);
+                        if (idToken != null && !idToken.isEmpty()) {
+                            DeliveredReceiptWorker.httpPatch(endpoint, idToken, payload);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }).start();
+        }
+        finish();
+    }
+
+    private void handleAnswer() {
+        if (handled) return;
+        handled = true;
+        stopPolling();
+        stopRinging();
+        TextifyNativePlugin.cancelCallNotificationStatic(this);
+        if (callId.equals(activeCallId)) activeCallId = "";
+
+        Intent open = new Intent(this, MainActivity.class);
+        open.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        open.putExtra(TextifyNativePlugin.EXTRA_CALL_ID, callId);
+        open.putExtra(TextifyNativePlugin.EXTRA_CALLER_ID, callerId);
+        open.putExtra(TextifyNativePlugin.EXTRA_CALLER_NAME, callerName);
+        open.putExtra(TextifyNativePlugin.EXTRA_CALLER_HANDLE, callerHandle);
+        open.putExtra(TextifyNativePlugin.EXTRA_CALL_TYPE, callType);
+        open.putExtra(TextifyNativePlugin.EXTRA_AUTO_ACCEPT, true);
+        startActivity(open);
+        finish();
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Silence ringer and dismiss full-screen view while keeping the notification tap active
+        closeSilently(false);
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopPolling();
+        stopRinging();
+        if (callId.equals(activeCallId)) activeCallId = "";
+        super.onDestroy();
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static final class CallGlyphView extends View {
+        private final boolean decline;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        CallGlyphView(Context ctx, boolean decline) {
+            super(ctx);
+            this.decline = decline;
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            paint.setStrokeWidth(Math.max(4f, w * 0.14f));
+            canvas.save();
+            if (decline) {
+                canvas.rotate(135f, w / 2f, h / 2f);
+            }
+            Path p = new Path();
+            p.moveTo(w * 0.22f, h * 0.26f);
+            p.quadTo(w * 0.20f, h * 0.78f, w * 0.74f, h * 0.78f);
+            canvas.drawPath(p, paint);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(w * 0.26f, h * 0.24f, w * 0.11f, paint);
+            canvas.drawCircle(w * 0.76f, h * 0.74f, w * 0.11f, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            canvas.restore();
+        }
+    }
+}
+"""
+)
+
+# 7. Official Capacitor Plugin registered BEFORE super.onCreate() — FCM token, prefs, dedup, device auth & screen share
 plugin_java = Path("android/app/src/main/java/com/textify/app/TextifyNativePlugin.java")
 plugin_java.write_text(
     """package com.textify.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -962,11 +1471,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.CancellationSignal;
 import android.provider.Settings;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -985,12 +1497,20 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.google.firebase.messaging.FirebaseMessaging;
 import java.util.UUID;
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "TextifyNative")
 public class TextifyNativePlugin extends Plugin {
     static final String PREFS = "textify_fcm";
     static final int NOTIF_REQUEST_CODE = 2002;
+    static final int CALL_NOTIF_ID = 999;
     static final String EXTRA_CHAT_ID = "openChatId";
+    static final String EXTRA_CALL_ID = "openCallId";
+    static final String EXTRA_CALLER_ID = "openCallerId";
+    static final String EXTRA_CALLER_NAME = "openCallerName";
+    static final String EXTRA_CALLER_HANDLE = "openCallerHandle";
+    static final String EXTRA_CALL_TYPE = "openCallType";
+    static final String EXTRA_AUTO_ACCEPT = "autoAcceptCall";
     private static final Object DEDUP_LOCK = new Object();
     private static final int MAX_DEDUP_KEYS = 60;
     private static volatile TextifyNativePlugin instance;
@@ -1139,6 +1659,110 @@ public class TextifyNativePlugin extends Plugin {
                     .apply();
             }
             return true;
+        }
+    }
+
+    static void cancelCallNotificationStatic(Context ctx) {
+        try {
+            NotificationManagerCompat.from(ctx).cancel(CALL_NOTIF_ID);
+        } catch (Exception ignored) {}
+    }
+
+    static String showIncomingCallNotification(
+        Context ctx,
+        String callId,
+        String callerId,
+        String callerName,
+        String callerHandle,
+        String callType,
+        String title,
+        String body,
+        boolean sound,
+        boolean vibrate,
+        String dedupKey
+    ) {
+        if (!hasNotifPermissionStatic(ctx)) return "permission_denied";
+        String safeCallId = callId != null ? callId : "";
+        String safeCallerName = (callerName != null && !callerName.isEmpty()) ? callerName : "Friend";
+        String safeCallerHandle = (callerHandle != null && !callerHandle.isEmpty()) ? callerHandle : "@friend";
+        String safeType = "video".equalsIgnoreCase(callType) ? "video" : "voice";
+        String safeTitle = (title != null && !title.isEmpty()) ? title : ("Incoming " + safeType + " call");
+        String safeBody = (body != null && !body.isEmpty()) ? body : (safeCallerName + " is calling you…");
+        String fp = "call|" + safeCallId + "|" + safeCallerName;
+        if (!shouldPostNotification(ctx, dedupKey, fp)) {
+            return "duplicate";
+        }
+        try {
+            ensureChannels(ctx);
+
+            Intent fullIntent = new Intent(ctx, IncomingCallActivity.class);
+            fullIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_NO_USER_ACTION
+            );
+            fullIntent.putExtra(EXTRA_CALL_ID, safeCallId);
+            fullIntent.putExtra(EXTRA_CALLER_ID, callerId != null ? callerId : "");
+            fullIntent.putExtra(EXTRA_CALLER_NAME, safeCallerName);
+            fullIntent.putExtra(EXTRA_CALLER_HANDLE, safeCallerHandle);
+            fullIntent.putExtra(EXTRA_CALL_TYPE, safeType);
+
+            Intent answerIntent = new Intent(ctx, MainActivity.class);
+            answerIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            );
+            answerIntent.putExtra(EXTRA_CALL_ID, safeCallId);
+            answerIntent.putExtra(EXTRA_CALLER_ID, callerId != null ? callerId : "");
+            answerIntent.putExtra(EXTRA_CALLER_NAME, safeCallerName);
+            answerIntent.putExtra(EXTRA_CALLER_HANDLE, safeCallerHandle);
+            answerIntent.putExtra(EXTRA_CALL_TYPE, safeType);
+            answerIntent.putExtra(EXTRA_AUTO_ACCEPT, true);
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent fullPi = PendingIntent.getActivity(ctx, CALL_NOTIF_ID, fullIntent, flags);
+            PendingIntent answerPi = PendingIntent.getActivity(ctx, CALL_NOTIF_ID + 1, answerIntent, flags);
+
+            String channelId = pickChannelId(true, sound, vibrate);
+            int defaults = 0;
+            if (sound) defaults |= NotificationCompat.DEFAULT_SOUND;
+            if (vibrate) defaults |= NotificationCompat.DEFAULT_VIBRATE;
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(R.drawable.ic_stat_textify)
+                .setColor(0xFFEF8826)
+                .setContentTitle(safeTitle)
+                .setContentText(safeBody)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(true)
+                .setTimeoutAfter(60_000L)
+                .setDefaults(defaults)
+                .setContentIntent(fullPi)
+                .addAction(0, "Answer", answerPi);
+
+            boolean allowFull = true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+                allowFull = nm != null && nm.canUseFullScreenIntent();
+            }
+            if (allowFull) {
+                builder.setFullScreenIntent(fullPi, true);
+            }
+            if (!sound) builder.setSilent(true);
+
+            NotificationManagerCompat.from(ctx).notify(CALL_NOTIF_ID, builder.build());
+            return "shown";
+        } catch (Exception ignored) {
+            return "notify_failed";
         }
     }
 
@@ -1385,6 +2009,157 @@ public class TextifyNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void consumePendingCall(PluginCall call) {
+        String raw = MainActivity.pendingCallJson;
+        MainActivity.pendingCallJson = "";
+        JSObject ret = new JSObject();
+        if (raw == null || raw.isEmpty()) {
+            ret.put("hasCall", false);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            JSONObject obj = new JSONObject(raw);
+            String callId = obj.optString("callId", "");
+            if (callId.isEmpty()) {
+                ret.put("hasCall", false);
+            } else {
+                ret.put("hasCall", true);
+                ret.put("callId", callId);
+                ret.put("callerId", obj.optString("callerId", ""));
+                ret.put("callerName", obj.optString("callerName", "Friend"));
+                ret.put("callerHandle", obj.optString("callerHandle", "@friend"));
+                ret.put("type", obj.optString("type", "voice"));
+                ret.put("autoAccept", obj.optBoolean("autoAccept", false));
+            }
+        } catch (Exception ignored) {
+            ret.put("hasCall", false);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cancelCallNotification(PluginCall call) {
+        cancelCallNotificationStatic(getContext());
+        call.resolve();
+    }
+
+    private boolean isDeviceAuthAvailable() {
+        try {
+            KeyguardManager km = (KeyguardManager) getContext().getSystemService(Context.KEYGUARD_SERVICE);
+            boolean keyguardSecure = km != null && km.isDeviceSecure();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                BiometricManager bm = getContext().getSystemService(BiometricManager.class);
+                if (bm != null) {
+                    int allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG
+                        | BiometricManager.Authenticators.BIOMETRIC_WEAK
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+                    if (bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS) {
+                        return true;
+                    }
+                }
+            }
+            return keyguardSecure;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void canUseDeviceAuth(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("available", isDeviceAuthAvailable());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void authenticateDevice(PluginCall call) {
+        String title = call.getString("title", "Unlock Textify");
+        String subtitle = call.getString("subtitle", "Confirm your fingerprint, face, or phone lock");
+        getActivity().runOnUiThread(() -> {
+            if (!isDeviceAuthAvailable()) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("reason", "not_enrolled");
+                call.resolve(ret);
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    final boolean[] settled = new boolean[] { false };
+                    int allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG
+                        | BiometricManager.Authenticators.BIOMETRIC_WEAK
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
+                    BiometricPrompt prompt = new BiometricPrompt.Builder(getContext())
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setAllowedAuthenticators(allowed)
+                        .build();
+                    CancellationSignal signal = new CancellationSignal();
+                    prompt.authenticate(
+                        signal,
+                        getContext().getMainExecutor(),
+                        new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                                if (settled[0]) return;
+                                settled[0] = true;
+                                JSObject ret = new JSObject();
+                                ret.put("ok", true);
+                                call.resolve(ret);
+                            }
+
+                            @Override
+                            public void onAuthenticationError(int errorCode, CharSequence errString) {
+                                if (settled[0]) return;
+                                settled[0] = true;
+                                JSObject ret = new JSObject();
+                                ret.put("ok", false);
+                                ret.put("reason",
+                                    (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                        || errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED)
+                                        ? "cancelled"
+                                        : "failed");
+                                call.resolve(ret);
+                            }
+                        }
+                    );
+                    return;
+                } catch (Exception ignored) {
+                    // Fall through to KeyguardManager below
+                }
+            }
+            try {
+                KeyguardManager km = (KeyguardManager) getContext().getSystemService(Context.KEYGUARD_SERVICE);
+                Intent confirm = km != null ? km.createConfirmDeviceCredentialIntent(title, subtitle) : null;
+                if (confirm == null) {
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    ret.put("reason", "not_enrolled");
+                    call.resolve(ret);
+                    return;
+                }
+                startActivityForResult(call, confirm, "handleDeviceAuthResult");
+            } catch (Exception ex) {
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("reason", "failed");
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @ActivityCallback
+    private void handleDeviceAuthResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        JSObject ret = new JSObject();
+        boolean ok = result != null && result.getResultCode() == Activity.RESULT_OK;
+        ret.put("ok", ok);
+        if (!ok) ret.put("reason", "cancelled");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void showNotification(PluginCall call) {
         String title = call.getString("title", "Textify");
         String body = call.getString("body", "New message");
@@ -1553,6 +2328,7 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
     private static final int PERM_REQUEST_CODE = 2001;
     static volatile String pendingChatId = "";
+    static volatile String pendingCallJson = "";
     static volatile String activeChatId = "";
     static volatile boolean notifPromptedOnce = false;
     static volatile boolean isForeground = false;
@@ -1578,6 +2354,7 @@ public class MainActivity extends BridgeActivity {
 
         TextifyNativePlugin.ensureChannels(this);
         captureLaunchChat(getIntent());
+        captureLaunchCall(getIntent());
 
         List<String> needed = new ArrayList<>();
         String[] basePerms = new String[] {
@@ -1656,6 +2433,21 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        String callJson = captureLaunchCall(intent);
+        if (!callJson.isEmpty() && bridge != null && bridge.getWebView() != null) {
+            final String expected = callJson;
+            runOnUiThread(() ->
+                bridge.getWebView().evaluateJavascript(
+                    "window.__textifyIncomingCall ? (window.__textifyIncomingCall(" + callJson + "), 'consumed') : 'pending'",
+                    value -> {
+                        if ("\\"consumed\\"".equals(value) && expected.equals(pendingCallJson)) {
+                            pendingCallJson = "";
+                        }
+                    }
+                )
+            );
+            return;
+        }
         String chatId = captureLaunchChat(intent);
         if (!chatId.isEmpty() && bridge != null && bridge.getWebView() != null) {
             String jsArg = JSONObject.quote(chatId);
@@ -1666,6 +2458,31 @@ public class MainActivity extends BridgeActivity {
                 )
             );
         }
+    }
+
+    private String captureLaunchCall(Intent intent) {
+        if (intent == null) return "";
+        String callId = intent.getStringExtra(TextifyNativePlugin.EXTRA_CALL_ID);
+        if (callId == null || callId.isEmpty()) return "";
+        try {
+            JSONObject obj = new JSONObject()
+                .put("callId", callId)
+                .put("callerId", safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_ID)))
+                .put("callerName", safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_NAME)))
+                .put("callerHandle", safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALLER_HANDLE)))
+                .put("type", safe(intent.getStringExtra(TextifyNativePlugin.EXTRA_CALL_TYPE)))
+                .put("autoAccept", intent.getBooleanExtra(TextifyNativePlugin.EXTRA_AUTO_ACCEPT, false));
+            pendingCallJson = obj.toString();
+            intent.removeExtra(TextifyNativePlugin.EXTRA_CALL_ID);
+            TextifyNativePlugin.cancelCallNotificationStatic(this);
+            return pendingCallJson;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
     }
 
     private String captureLaunchChat(Intent intent) {
@@ -1680,4 +2497,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured Android v1.1.0: Firebase Messaging (FCM HTTP v1), DeliveredReceiptWorker (WorkManager), TextifyNativePlugin (no persistent keep-alive service!), colors.xml, ScreenShareService, MainActivity, Manifest.")
+print("Configured Android v1.1.1: IncomingCallActivity (call screen first!), BiometricPrompt/KeyguardManager device lock, FCM HTTP v1, DeliveredReceiptWorker, TextifyNativePlugin, ScreenShareService, MainActivity, Manifest.")
