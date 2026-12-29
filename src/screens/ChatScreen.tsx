@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Clock,
   Copy,
   FileText,
   Image as ImageIcon,
@@ -295,8 +296,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         <button
           type="button"
+          disabled={Boolean(chat.peerDeleted)}
           onClick={() => onStartCall('voice')}
-          className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable shrink-0"
+          className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] disabled:opacity-35 pressable shrink-0"
           aria-label={`Voice call ${chat.name}`}
         >
           <Phone size={19} strokeWidth={2} />
@@ -304,8 +306,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         <button
           type="button"
+          disabled={Boolean(chat.peerDeleted)}
           onClick={() => onStartCall('video')}
-          className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable shrink-0"
+          className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] disabled:opacity-35 pressable shrink-0"
           aria-label={`Video call ${chat.name}`}
         >
           <Video size={20} strokeWidth={2} />
@@ -460,11 +463,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           const dayLabel = formatDateDivider(msg.createdAt);
           const prevDayLabel = idx > 0 ? formatDateDivider(chat.messages[idx - 1].createdAt) : null;
           const showDivider = dayLabel !== prevDayLabel;
-          const tickEl = isMe && readReceipts ? (
-            msg.status === 'read' ? (
-              <CheckCheck size={15} strokeWidth={2.2} className="text-[var(--accent-tick)]" aria-label="Read" />
+          const tickEl = isMe ? (
+            msg.status === 'sending' ? (
+              <Clock size={12} strokeWidth={2.2} className="text-[var(--ink-muted)]" aria-label="Sending" />
             ) : msg.status === 'sent' ? (
               <Check size={14} strokeWidth={2.2} className="text-[var(--ink-muted)]" aria-label="Sent" />
+            ) : msg.status === 'read' && readReceipts ? (
+              <CheckCheck size={15} strokeWidth={2.2} className="text-[var(--accent-tick)]" aria-label="Seen" />
             ) : (
               <CheckCheck size={15} strokeWidth={2.2} className="text-[var(--ink-muted)]" aria-label="Delivered" />
             )
@@ -797,7 +802,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         aria-hidden="true"
       />
 
-      {/* Bottom Composer Bar */}
+      {/* Bottom Composer Bar (or Deleted Account Notice) */}
+      {chat.peerDeleted ? (
+        <div className="relative z-20 safe-bottom px-4 pt-3 pb-3 bg-[var(--bg-danger-soft)] border-t border-[var(--border-subtle)] text-center shrink-0">
+          <p className="text-[13px] font-bold text-[var(--danger)]">
+            This account has been deleted. You can no longer send messages or calls.
+          </p>
+        </div>
+      ) : (
       <form
         onSubmit={handleSubmit}
         className="relative z-20 safe-bottom px-3 pt-2 flex items-center gap-2 bg-[var(--bg-app)]/92 backdrop-blur-sm shrink-0"
@@ -896,6 +908,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </button>
         )}
       </form>
+      )}
     </div>
   );
 };

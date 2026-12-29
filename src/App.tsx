@@ -5,12 +5,14 @@ import {
   answerLiveWebRtcCall,
   clearRemoteChat,
   deleteCallRecord,
+  deleteCurrentAccount,
   deleteRemoteMessage,
   ensureUserProfile,
   findUserByQuery,
   isSignupInProgress,
   loginWithEmail,
   logoutUser,
+  markChatDelivered,
   markChatRead,
   openOrCreateDirectChat,
   reloadAndCheckVerified,
@@ -81,6 +83,7 @@ export const App: React.FC = () => {
     lastSeen: string;
     name?: string;
     avatar?: string;
+    deleted?: boolean;
   } | null>(null);
   const [calls, setCalls] = useState<CallRecord[]>([]);
   const [incomingCall, setIncomingCall] = useState<IncomingCallDoc | null>(null);
@@ -231,7 +234,15 @@ export const App: React.FC = () => {
     if (!profile || !emailVerified) return;
     const unsubChats = subscribeChats(
       profile.uid,
-      (list) => setChats(list),
+      (list) => {
+        setChats(list);
+        // Mark newly arrived peer messages as "delivered" even while user is on Home screen
+        list.forEach((c) => {
+          if (c.lastMessageSenderId && c.lastMessageSenderId !== profile.uid && c.lastMessageStatus === 'sent') {
+            void markChatDelivered(c.id, profile.uid);
+          }
+        });
+      },
       (err) => showToast(`Chat sync error: ${err.message}`)
     );
     const unsubCalls = subscribeCallHistory(profile.uid, setCalls);
@@ -267,12 +278,17 @@ export const App: React.FC = () => {
       return;
     }
     const unsub = subscribeMessages(activeChatId, (msgs) => {
+      const hasUnreadFromPeer = msgs.some(
+        (m) => m.senderId !== profile.uid && m.status !== 'read' && m.status !== 'sending'
+      );
+      if (hasUnreadFromPeer) {
+        void markChatRead(activeChatId, profile.uid, settings.readReceipts);
+      }
       if (prevMsgCountRef.current > 0 && msgs.length > prevMsgCountRef.current) {
         const newest = msgs[msgs.length - 1];
         if (newest && newest.senderId !== profile.uid) {
           playMessageChime(settings.messageSounds);
           triggerHaptic(settings.vibration, 20);
-          void markChatRead(activeChatId, profile.uid, settings.readReceipts);
         }
       }
       prevMsgCountRef.current = msgs.length;
@@ -485,10 +501,11 @@ export const App: React.FC = () => {
     if (route.name !== 'chat' || !activeChatBase) return undefined;
     return {
       ...activeChatBase,
-      name: peerPresence?.name || activeChatBase.name,
-      avatar: peerPresence?.avatar ?? activeChatBase.avatar,
-      online: peerPresence ? peerPresence.online : activeChatBase.online,
+      name: peerPresence?.deleted ? 'Deleted Account' : peerPresence?.name || activeChatBase.name,
+      avatar: peerPresence?.deleted ? '' : peerPresence?.avatar ?? activeChatBase.avatar,
+      online: peerPresence?.deleted ? false : peerPresence ? peerPresence.online : activeChatBase.online,
       lastSeen: peerPresence ? peerPresence.lastSeen : activeChatBase.lastSeen,
+      peerDeleted: Boolean(peerPresence?.deleted),
       messages: activeMessages,
     };
   }, [route.name, activeChatBase, activeMessages, peerPresence]);
@@ -587,10 +604,6 @@ export const App: React.FC = () => {
             onMarkAllRead={() => {
               chats.forEach((c) => void markChatRead(c.id, profile.uid, settings.readReceipts));
               showToast('All chats marked read');
-            }}
-            onReplaySplash={() => {
-              setSplashDone(false);
-              setRoute({ name: 'splash' });
             }}
             hasMiniCallBar={showMiniBar}
           />
@@ -762,9 +775,14 @@ export const App: React.FC = () => {
               setRoute({ name: 'auth' });
               showToast('Signed out of Textify');
             }}
-            onReplaySplash={() => {
-              setSplashDone(false);
-              setRoute({ name: 'splash' });
+            onDeleteAccount={async () => {
+              cleanupCallMedia();
+              setActiveCall(null);
+              await deleteCurrentAccount(profile);
+              setProfile(null);
+              setEmailVerified(false);
+              setRoute({ name: 'auth' });
+              showToast('Account deleted permanently');
             }}
             onToast={showToast}
             hasMiniCallBar={showMiniBar}
