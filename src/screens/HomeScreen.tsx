@@ -16,6 +16,7 @@ import {
   Trash2,
   UserMinus,
   UserRound,
+  Users,
   Video,
   X,
 } from 'lucide-react';
@@ -23,7 +24,7 @@ import type { CallRecord, CallType, ChatThread, HomeTab } from '../types';
 import { formatDuration } from '../services/storage';
 import { triggerHaptic } from '../services/imageUtils';
 import { Avatar } from '../components/Avatar';
-import { TextifyLogo } from '../components/TextifyLogo';
+import { HomeWallpaperWaves, TextifyLogo } from '../components/TextifyLogo';
 
 interface HomeScreenProps {
   myUid: string;
@@ -47,6 +48,7 @@ interface HomeScreenProps {
   }) => void;
   onOpenSettings: () => void;
   onOpenQr: () => void;
+  onOpenNewGroup: () => void;
   onOpenNewChat: () => void;
   onMarkAllRead: () => void;
   typingNowMs?: number;
@@ -69,14 +71,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onStartCall,
   onOpenSettings,
   onOpenQr,
+  onOpenNewGroup,
   onOpenNewChat,
   onMarkAllRead,
   typingNowMs = Date.now(),
   hasMiniCallBar = false,
 }) => {
-  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
   const [holdChat, setHoldChat] = useState<ChatThread | null>(null);
   const [holdConfirm, setHoldConfirm] = useState<'clear' | 'delete' | null>(null);
   const [holdBusy, setHoldBusy] = useState(false);
@@ -119,11 +122,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   return (
     <div className="screen-enter relative flex flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
+      {/* Warm organic Textify wave wallpaper */}
+      <HomeWallpaperWaves />
+
       {/* Top App Bar */}
       <header
-        className={`${
+        className={`relative z-20 ${
           hasMiniCallBar ? 'pt-3' : 'safe-top'
-        } px-4 pb-2 flex items-center justify-between gap-2 bg-[var(--bg-app)] shrink-0`}
+        } px-4 pb-1.5 flex items-center justify-between gap-2 bg-[var(--bg-app)]/78 backdrop-blur-sm shrink-0`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <TextifyLogo size={36} className="shrink-0" />
@@ -133,18 +139,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
 
         <div className="relative flex items-center gap-0.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setSearchOpen((v) => !v);
-              if (searchOpen) setQuery('');
-            }}
-            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
-            aria-label={searchOpen ? 'Close search' : 'Search chats and calls'}
-          >
-            {searchOpen ? <X size={21} strokeWidth={2} /> : <Search size={21} strokeWidth={2} />}
-          </button>
-
           <button
             type="button"
             onClick={onOpenQr}
@@ -175,6 +169,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 role="menu"
                 className="absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenNewGroup();
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                >
+                  <Users size={16} className="text-[var(--ink-brand)]" />
+                  <span>New group</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
@@ -217,37 +223,35 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </header>
 
-      {/* Expandable Search Bar */}
-      {searchOpen && (
-        <div className="px-4 pb-2.5 shrink-0">
-          <div className="flex items-center gap-2 rounded-full bg-[var(--bg-card)] px-4 py-2.5 ring-1 ring-[var(--border-subtle)] focus-within:ring-[var(--accent)]">
-            <Search size={16} className="text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={activeTab === 'chats' ? 'Search chats or messages…' : 'Search calls…'}
-              autoFocus
-              className="w-full bg-transparent text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
-            />
-            {query && (
-              <button
-                type="button"
-                onClick={() => setQuery('')}
-                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                aria-label="Clear search"
-              >
-                <X size={15} />
-              </button>
-            )}
-          </div>
+      {/* Always-visible Search Bar */}
+      <div className="relative z-10 px-4 pt-1 pb-2 shrink-0">
+        <div className="flex items-center gap-2.5 rounded-full bg-[var(--bg-surface)]/92 px-4 py-2.5 shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)] focus-within:ring-[var(--accent)]">
+          <Search size={17} className="text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={activeTab === 'chats' ? 'Search chats, groups…' : 'Search calls…'}
+            aria-label={activeTab === 'chats' ? 'Search chats or groups' : 'Search calls'}
+            className="w-full bg-transparent text-[14.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="w-6 h-6 rounded-full flex items-center justify-center text-[var(--ink-muted)] hover:bg-[var(--bg-peach)] hover:text-[var(--ink-primary)]"
+              aria-label="Clear search"
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Segmented Pill Tabs: Chats | Calls */}
       <nav
         aria-label="Primary sections"
-        className="px-4 pt-1.5 pb-3 grid grid-cols-2 gap-2 shrink-0"
+        className="relative z-10 px-4 pt-1 pb-2.5 grid grid-cols-2 gap-2 shrink-0"
       >
         <button
           type="button"
@@ -279,7 +283,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       </nav>
 
       {/* Scrollable Body */}
-      <main className="textify-scroll flex-1 px-4 pb-24">
+      <main className="textify-scroll relative z-10 flex-1 px-4 pb-24">
         {activeTab === 'chats' ? (
           <>
             {!welcomeDismissed && !query && (
@@ -592,9 +596,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* Floating Action Button */}
       <button
         type="button"
-        onClick={onOpenNewChat}
+        onClick={() => {
+          if (activeTab === 'calls') {
+            onOpenNewChat();
+          } else {
+            setFabOpen(true);
+          }
+        }}
         className="absolute right-5 bottom-5 z-20 flex h-[56px] w-[56px] items-center justify-center rounded-[18px] bg-[var(--accent)] text-white shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
-        aria-label={activeTab === 'chats' ? 'Add friend or new chat' : 'Start a new call'}
+        aria-label={activeTab === 'chats' ? 'New chat or group' : 'Start a new call'}
       >
         {activeTab === 'chats' ? (
           <SquarePen size={23} strokeWidth={2.2} />
@@ -602,6 +612,71 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <Phone size={22} strokeWidth={2.2} />
         )}
       </button>
+
+      {/* New Chat / New Group FAB Sheet */}
+      {fabOpen && (
+        <div
+          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          onClick={() => setFabOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+          >
+            <div className="flex items-center justify-between pb-1">
+              <h2 className="text-[18px] font-extrabold text-[var(--ink-brand)]">
+                Start messaging
+              </h2>
+              <button
+                type="button"
+                onClick={() => setFabOpen(false)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-peach)]"
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setFabOpen(false);
+                onOpenNewGroup();
+              }}
+              className="flex w-full items-center gap-3.5 rounded-2xl bg-[var(--bg-card)] px-4 py-3.5 text-left hover:bg-[var(--bg-peach)] pressable"
+            >
+              <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent)] text-white shrink-0">
+                <Users size={18} />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold text-[var(--ink-primary)]">New group</div>
+                <div className="text-[12.5px] text-[var(--ink-secondary)]">
+                  Create a group chat with your friends
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFabOpen(false);
+                onOpenQr();
+              }}
+              className="flex w-full items-center gap-3.5 rounded-2xl bg-[var(--bg-card)] px-4 py-3.5 text-left hover:bg-[var(--bg-peach)] pressable"
+            >
+              <span className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-peach)] text-[var(--ink-brand)] shrink-0">
+                <ScanLine size={18} />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold text-[var(--ink-primary)]">
+                  Add friend (QR / @username)
+                </div>
+                <div className="text-[12.5px] text-[var(--ink-secondary)]">
+                  Scan a code or look up a friend by handle
+                </div>
+              </div>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Hold-on-Chat Action Sheet (Clear / Delete chat / View profile) */}
       {holdChat && (
@@ -679,7 +754,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             ) : holdConfirm === 'delete' ? (
               <div className="rounded-2xl bg-[var(--bg-danger-soft)] p-4 space-y-3">
                 <p className="text-[13.5px] font-bold text-[var(--danger)]">
-                  Delete this chat and remove {holdChat.name} from your list?
+                  {holdChat.isGroup
+                    ? `Leave group "${holdChat.name}"?`
+                    : `Delete this chat and remove ${holdChat.name} from your list?`}
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -743,7 +820,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-[14.5px] font-bold text-[var(--danger)] pressable"
                   >
                     <UserMinus size={18} />
-                    <span>Delete chat</span>
+                    <span>{holdChat.isGroup ? 'Leave group' : 'Delete chat'}</span>
                   </button>
                 )}
               </>
