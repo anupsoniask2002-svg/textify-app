@@ -1787,10 +1787,29 @@ export async function answerLiveWebRtcCall(params: {
     }
   };
 
-  if (params.incoming.offer) {
-    await pc.setRemoteDescription(new RTCSessionDescription(params.incoming.offer));
-    await flushIce();
+  let callDataOffer = params.incoming.offer;
+  if (!callDataOffer) {
+    const snap = await getDoc(callDocRef);
+    if (!snap.exists()) {
+      localStream.getTracks().forEach((t) => t.stop());
+      pc.close();
+      throw new Error('This call has already ended.');
+    }
+    const rawData = snap.data();
+    if (rawData.status !== 'ringing') {
+      localStream.getTracks().forEach((t) => t.stop());
+      pc.close();
+      throw new Error('This call is no longer ringing.');
+    }
+    callDataOffer = rawData.offer as RTCSessionDescriptionInit | undefined;
+    if (!callDataOffer) {
+      localStream.getTracks().forEach((t) => t.stop());
+      pc.close();
+      throw new Error('Call connection data unavailable.');
+    }
   }
+  await pc.setRemoteDescription(new RTCSessionDescription(callDataOffer));
+  await flushIce();
   const answer = await pc.createAnswer();
   await pc.setLocalDescription(answer);
 
@@ -1867,6 +1886,28 @@ export async function updateCallStatus(
     durationSec,
     endedAt: serverTimestamp(),
   }).catch(() => {});
+}
+
+export async function getCallById(callId: string): Promise<IncomingCallDoc | null> {
+  if (!callId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'calls', callId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      callId: snap.id,
+      callerId: (data.callerId as string) || '',
+      callerName: (data.callerName as string) || 'Friend',
+      callerHandle: (data.callerHandle as string) || '@friend',
+      callerAvatar: (data.callerAvatar as string) || '',
+      calleeId: (data.calleeId as string) || '',
+      type: (data.type as CallType) || 'voice',
+      status: (data.status as string) || 'ended',
+      offer: data.offer as RTCSessionDescriptionInit | undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function subscribeIncomingCalls(
