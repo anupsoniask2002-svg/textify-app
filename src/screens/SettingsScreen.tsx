@@ -22,6 +22,11 @@ import {
 import type { AppSettings, FontSizeMode, ThemeMode, UserProfile } from '../types';
 import { APP_VERSION } from '../data/seed';
 import { formatBytes, getLocalStorageUsageBytes } from '../services/storage';
+import {
+  isSystemNotificationsEnabled,
+  requestSystemNotificationPermission,
+  showSystemNotification,
+} from '../services/notifications';
 import { Avatar } from '../components/Avatar';
 import { TextifyLogo } from '../components/TextifyLogo';
 
@@ -339,29 +344,74 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </button>
           </div>
         );
-      case 'notifications':
+      case 'notifications': {
+        const sysEnabled = isSystemNotificationsEnabled();
         return (
-          <div className="divide-y divide-[var(--border-subtle)]">
-            <ToggleRow
-              title="Message sounds"
-              desc="Play subtle chime for incoming messages"
-              value={settings.messageSounds}
-              onChange={(v) => onUpdateSettings({ messageSounds: v })}
-            />
-            <ToggleRow
-              title="Vibration"
-              desc="Haptic pulse for new chats and calls"
-              value={settings.vibration}
-              onChange={(v) => onUpdateSettings({ vibration: v })}
-            />
-            <ToggleRow
-              title="Call alerts"
-              desc="Full-screen incoming voice & video alerts"
-              value={settings.callAlerts}
-              onChange={(v) => onUpdateSettings({ callAlerts: v })}
-            />
+          <div className="space-y-3">
+            <div className="divide-y divide-[var(--border-subtle)]">
+              <ToggleRow
+                title="Message sounds"
+                desc="Play chime for incoming messages"
+                value={settings.messageSounds}
+                onChange={(v) => onUpdateSettings({ messageSounds: v })}
+              />
+              <ToggleRow
+                title="Vibration"
+                desc="Haptic pulse for new chats and calls"
+                value={settings.vibration}
+                onChange={(v) => onUpdateSettings({ vibration: v })}
+              />
+              <ToggleRow
+                title="Call alerts"
+                desc="Incoming voice & video alert banner"
+                value={settings.callAlerts}
+                onChange={(v) => onUpdateSettings({ callAlerts: v })}
+              />
+            </div>
+
+            <div className="rounded-2xl bg-[var(--bg-card)] p-3.5 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13.5px] font-bold text-[var(--ink-primary)]">
+                  System notifications
+                </div>
+                <div className="text-[12px] text-[var(--ink-secondary)]">
+                  {sysEnabled ? 'Allowed on this device' : 'Blocked — tap Enable to allow'}
+                </div>
+              </div>
+              {!sysEnabled ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestSystemNotificationPermission();
+                    onToast('Grant notification permission if prompted');
+                  }}
+                  className="rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-bold text-white pressable"
+                >
+                  Enable
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    showSystemNotification({
+                      title: 'Textify test notification',
+                      body: 'Message alerts are working!',
+                    });
+                    onToast('Test notification sent');
+                  }}
+                  className="rounded-full bg-[var(--bg-peach)] px-3.5 py-1.5 text-[12px] font-bold text-[var(--ink-brand)] pressable"
+                >
+                  Test
+                </button>
+              )}
+            </div>
+
+            <p className="text-[12px] text-[var(--ink-muted)] leading-snug">
+              Alerts appear instantly while Textify is open or running in the background. Note: waking a fully force-closed app requires Firebase Blaze / FCM push server.
+            </p>
           </div>
         );
+      }
       case 'appearance':
         return (
           <div className="grid grid-cols-3 gap-2.5">
