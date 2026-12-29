@@ -413,7 +413,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <button
           type="button"
           disabled={Boolean(chat.peerDeleted)}
-          onClick={() => onStartCall('voice')}
+          onClick={() => {
+            if (chat.isGroup) {
+              onToast('Group calls coming soon — open a member profile to call 1-on-1.');
+              return;
+            }
+            onStartCall('voice');
+          }}
           className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] disabled:opacity-35 pressable shrink-0"
           aria-label={`Voice call ${chat.name}`}
         >
@@ -423,7 +429,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <button
           type="button"
           disabled={Boolean(chat.peerDeleted)}
-          onClick={() => onStartCall('video')}
+          onClick={() => {
+            if (chat.isGroup) {
+              onToast('Group calls coming soon — open a member profile to call 1-on-1.');
+              return;
+            }
+            onStartCall('video');
+          }}
           className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] disabled:opacity-35 pressable shrink-0"
           aria-label={`Video call ${chat.name}`}
         >
