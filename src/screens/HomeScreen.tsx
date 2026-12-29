@@ -43,6 +43,7 @@ interface HomeScreenProps {
   onOpenQr: () => void;
   onOpenNewChat: () => void;
   onMarkAllRead: () => void;
+  typingNowMs?: number;
   hasMiniCallBar?: boolean;
 }
 
@@ -62,6 +63,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onOpenQr,
   onOpenNewChat,
   onMarkAllRead,
+  typingNowMs = Date.now(),
   hasMiniCallBar = false,
 }) => {
   const [searchOpen, setSearchOpen] = useState(false);
@@ -368,42 +370,53 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           </div>
 
                           <div className="mt-1 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1 min-w-0">
-                              {isMine && preview !== 'Say hello!' && (
-                                chat.lastMessageStatus === 'sending' ? (
-                                  <Clock
-                                    size={13}
-                                    strokeWidth={2.2}
-                                    className="shrink-0 text-[var(--ink-muted)]"
-                                    aria-label="Sending"
-                                  />
-                                ) : chat.lastMessageStatus === 'sent' ? (
-                                  <Check
-                                    size={15}
-                                    strokeWidth={2.2}
-                                    className="shrink-0 text-[var(--ink-muted)]"
-                                    aria-label="Sent"
-                                  />
-                                ) : chat.lastMessageStatus === 'read' ? (
-                                  <CheckCheck
-                                    size={16}
-                                    strokeWidth={2.2}
-                                    className="shrink-0 text-[var(--accent-tick)]"
-                                    aria-label="Seen"
-                                  />
-                                ) : (
-                                  <CheckCheck
-                                    size={16}
-                                    strokeWidth={2.2}
-                                    className="shrink-0 text-[var(--ink-muted)]"
-                                    aria-label="Delivered"
-                                  />
-                                )
-                              )}
-                              <span className="text-[14px] text-[var(--ink-secondary)] truncate">
-                                {preview}
+                            {chat.peerTypingAt && typingNowMs - chat.peerTypingAt < 5500 ? (
+                              <span className="inline-flex items-center gap-1 text-[13.5px] font-bold italic text-[var(--accent)]">
+                                <span>typing</span>
+                                <span className="inline-flex items-center gap-[2px]" aria-hidden="true">
+                                  <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" />
+                                  <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" style={{ animationDelay: '0.15s' }} />
+                                  <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" style={{ animationDelay: '0.3s' }} />
+                                </span>
                               </span>
-                            </div>
+                            ) : (
+                              <div className="flex items-center gap-1 min-w-0">
+                                {isMine && preview !== 'Say hello!' && (
+                                  chat.lastMessageStatus === 'sending' ? (
+                                    <Clock
+                                      size={13}
+                                      strokeWidth={2.2}
+                                      className="shrink-0 text-[var(--ink-muted)]"
+                                      aria-label="Sending"
+                                    />
+                                  ) : chat.lastMessageStatus === 'sent' ? (
+                                    <Check
+                                      size={15}
+                                      strokeWidth={2.2}
+                                      className="shrink-0 text-[var(--ink-muted)]"
+                                      aria-label="Sent"
+                                    />
+                                  ) : chat.lastMessageStatus === 'read' ? (
+                                    <CheckCheck
+                                      size={16}
+                                      strokeWidth={2.2}
+                                      className="shrink-0 text-[var(--accent-tick)]"
+                                      aria-label="Seen"
+                                    />
+                                  ) : (
+                                    <CheckCheck
+                                      size={16}
+                                      strokeWidth={2.2}
+                                      className="shrink-0 text-[var(--ink-muted)]"
+                                      aria-label="Delivered"
+                                    />
+                                  )
+                                )}
+                                <span className="text-[14px] text-[var(--ink-secondary)] truncate">
+                                  {preview}
+                                </span>
+                              </div>
+                            )}
 
                             {chat.unreadCount > 0 && (
                               <span
