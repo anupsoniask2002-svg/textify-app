@@ -120,14 +120,14 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
 
   return (
     <div
-      className="absolute inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[2px]"
+      className="sheet-backdrop absolute inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[2px]"
       onClick={() => {
         if (!busy) onClose();
       }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-h-[88dvh] flex flex-col rounded-t-[30px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
+        className="sheet-up w-full max-h-[88dvh] flex flex-col rounded-t-[30px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
       >
         {/* Top bar */}
         <div className="flex items-center justify-between mb-2 shrink-0">

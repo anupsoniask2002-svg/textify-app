@@ -125,7 +125,7 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({
       : EMOJI_CATEGORIES.find((c) => c.id === catId)?.items || recent;
 
   return (
-    <div className="relative z-20 mx-3 mb-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]">
+    <div className="tray-rise relative z-20 mx-3 mb-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]">
       {/* Top Segmented Tabs */}
       <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--bg-card)] p-1 mb-2.5">
         <button
