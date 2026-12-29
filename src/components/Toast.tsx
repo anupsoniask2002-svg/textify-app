@@ -19,7 +19,7 @@ export const Toast: React.FC<ToastProps> = ({ message, onDismiss }) => {
     <div
       role="status"
       aria-live="polite"
-      className="screen-enter pointer-events-none fixed sm:absolute bottom-24 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 whitespace-nowrap rounded-full bg-[var(--ink-brand)] px-4 py-2.5 text-[13px] font-semibold text-[var(--bg-app)] shadow-lg"
+      className="toast-enter pointer-events-none fixed sm:absolute bottom-24 left-1/2 z-50 flex items-center gap-2 whitespace-nowrap rounded-full bg-[var(--ink-brand)] px-4 py-2.5 text-[13px] font-semibold text-[var(--bg-app)] shadow-lg"
     >
       <CheckCircle2 size={15} className="text-[var(--accent)] shrink-0" aria-hidden="true" />
       <span>{message}</span>
