@@ -61,19 +61,48 @@ stat_icon.write_text(
 """
 )
 
-# 3b. Android 12+ native launch splash theme (#FFFBF6 + Textify logo, zero blue Capacitor X!)
+# 3b. Unstretched layer-list splash drawable (fixed dp centered logo, NEVER squeezed!)
+splash_layer = Path("android/app/src/main/res/drawable/splash_layer.xml")
+splash_layer.parent.mkdir(parents=True, exist_ok=True)
+splash_layer.write_text(
+    """<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#FFFBF6" />
+        </shape>
+    </item>
+    <item
+        android:width="180dp"
+        android:height="180dp"
+        android:gravity="center"
+        android:drawable="@drawable/splash_logo_textify" />
+</layer-list>
+"""
+)
+
+# 3c. Android 12+ native launch splash theme (#FFFBF6 + Textify logo, zero blue Capacitor X or stretch!)
 styles_v31 = Path("android/app/src/main/res/values-v31/styles.xml")
 styles_v31.parent.mkdir(parents=True, exist_ok=True)
 styles_v31.write_text(
     """<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
-        <item name="android:background">@drawable/splash</item>
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
         <item name="android:windowBackground">#FFFBF6</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:background">@drawable/splash_layer</item>
+        <item name="android:windowBackground">@drawable/splash_layer</item>
         <item name="android:windowSplashScreenBackground">#FFFBF6</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo_textify</item>
         <item name="android:windowSplashScreenIconBackgroundColor">#FFFBF6</item>
-        <item name="android:statusBarColor">#FFFBF6</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>
@@ -83,18 +112,27 @@ styles_v31.write_text(
 styles_xml = Path("android/app/src/main/res/values/styles.xml")
 if styles_xml.exists():
     s_txt = styles_xml.read_text()
-    if "windowSplashScreenBackground" not in s_txt and "</style>" in s_txt:
-        if 'name="AppTheme.NoActionBarLaunch"' in s_txt:
-            target = '<item name="android:background">@drawable/splash</item>'
-            repl = (
-                '<item name="android:background">@drawable/splash</item>\n'
-                '        <item name="android:windowBackground">#FFFBF6</item>\n'
-                '        <item name="android:statusBarColor">#FFFBF6</item>\n'
-                '        <item name="android:windowLightStatusBar">true</item>'
-            )
-            if target in s_txt:
-                s_txt = s_txt.replace(target, repl, 1)
-                styles_xml.write_text(s_txt)
+    if 'name="AppTheme.NoActionBarLaunch"' in s_txt:
+        target = '<item name="android:background">@drawable/splash</item>'
+        repl = (
+            '<item name="android:background">@drawable/splash_layer</item>\n'
+            '        <item name="android:windowBackground">@drawable/splash_layer</item>\n'
+            '        <item name="android:statusBarColor">@android:color/transparent</item>\n'
+            '        <item name="android:windowLightStatusBar">true</item>'
+        )
+        if target in s_txt:
+            s_txt = s_txt.replace(target, repl, 1)
+    if 'name="AppTheme.NoActionBar"' in s_txt and "windowLightStatusBar" not in s_txt:
+        bar_target = '<item name="windowNoTitle">true</item>'
+        bar_repl = (
+            '<item name="windowNoTitle">true</item>\n'
+            '        <item name="android:windowBackground">#FFFBF6</item>\n'
+            '        <item name="android:statusBarColor">@android:color/transparent</item>\n'
+            '        <item name="android:windowLightStatusBar">true</item>'
+        )
+        if bar_target in s_txt:
+            s_txt = s_txt.replace(bar_target, bar_repl, 1)
+    styles_xml.write_text(s_txt)
 
 # 4. Official Capacitor Plugin registered BEFORE super.onCreate() — zero load race!
 plugin_java = Path("android/app/src/main/java/com/textify/app/TextifyNativePlugin.java")
@@ -329,6 +367,25 @@ public class TextifyNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setStatusBarStyle(PluginCall call) {
+        boolean isDark = Boolean.TRUE.equals(call.getBoolean("dark", false));
+        getActivity().runOnUiThread(() -> {
+            try {
+                androidx.core.view.WindowInsetsControllerCompat ctrl =
+                    androidx.core.view.WindowCompat.getInsetsController(
+                        getActivity().getWindow(),
+                        getActivity().getWindow().getDecorView()
+                    );
+                ctrl.setAppearanceLightStatusBars(!isDark);
+                ctrl.setAppearanceLightNavigationBars(!isDark);
+            } catch (Exception ignored) {
+                // Ignore
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void openEmail(PluginCall call) {
         String to = call.getString("to", "anupsoni.in@gmail.com");
         String subject = call.getString("subject", "Textify Support");
@@ -371,12 +428,16 @@ main_java.write_text(
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.SystemBarStyle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.ArrayList;
 import java.util.List;
@@ -393,7 +454,15 @@ public class MainActivity extends BridgeActivity {
         // Register native plugin BEFORE super.onCreate() so it exists before WebView loads index.html
         registerPlugin(TextifyNativePlugin.class);
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
+        EdgeToEdge.enable(
+            this,
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        );
+        WindowInsetsControllerCompat barCtrl =
+            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        barCtrl.setAppearanceLightStatusBars(true);
+        barCtrl.setAppearanceLightNavigationBars(true);
 
         TextifyNativePlugin.ensureChannels(this);
         captureLaunchChat(getIntent());
@@ -484,4 +553,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured AndroidManifest.xml, styles-v31, ic_stat_textify.xml, TextifyNativePlugin.java, and MainActivity.java (v1.0.5)")
+print("Configured AndroidManifest.xml, ic_stat_textify.xml, TextifyNativePlugin.java, and MainActivity.java (v1.0.4)")

@@ -9,15 +9,19 @@ import {
   ShieldCheck,
   Trash2,
   UserMinus,
+  UserPlus,
+  Users,
   Video,
   X,
 } from 'lucide-react';
-import type { CallType, ChatThread } from '../types';
+import type { CallType, ChatThread, ParticipantProfile } from '../types';
 import { subscribeUserPresence } from '../services/firebaseService';
 import { Avatar } from './Avatar';
 
 interface FriendProfileModalProps {
   chat: ChatThread;
+  myUid?: string;
+  allChats?: ChatThread[];
   isBlocked: boolean;
   onClose: () => void;
   onMessage: () => void;
@@ -25,11 +29,14 @@ interface FriendProfileModalProps {
   onToggleBlock: () => void;
   onClearChat: () => Promise<void>;
   onRemoveFriend: () => Promise<void>;
+  onAddMembers?: (members: ParticipantProfile[]) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
 export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   chat,
+  myUid = '',
+  allChats = [],
   isBlocked,
   onClose,
   onMessage,
@@ -37,6 +44,7 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   onToggleBlock,
   onClearChat,
   onRemoveFriend,
+  onAddMembers,
   onToast,
 }) => {
   const [live, setLive] = useState<{
@@ -60,8 +68,26 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const [busy, setBusy] = useState<'clear' | 'remove' | null>(null);
+  const [addingOpen, setAddingOpen] = useState(false);
+  const [busy, setBusy] = useState<'clear' | 'remove' | 'add' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const availableToAdd: ParticipantProfile[] = chat.isGroup
+    ? allChats
+        .filter(
+          (c) =>
+            !c.isGroup &&
+            c.peerUid &&
+            !c.peerDeleted &&
+            !chat.participants.includes(c.peerUid)
+        )
+        .map((c) => ({
+          uid: c.peerUid!,
+          name: c.name,
+          handle: c.handle,
+          avatar: c.avatar || '',
+        }))
+    : [];
 
   useEffect(() => {
     if (!chat.peerUid || chat.isGroup) return;
@@ -161,12 +187,96 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
               <span>{live.deleted ? 'No longer on Textify' : live.online ? 'Online now' : live.lastSeen}</span>
             </div>
 
-            {displayBio && (
+            {(chat.isGroup ? chat.groupDescription : displayBio) && (
               <p className="mt-2.5 max-w-[290px] text-[13.5px] text-[var(--ink-secondary)] leading-relaxed">
-                {displayBio}
+                {chat.isGroup ? chat.groupDescription : displayBio}
               </p>
             )}
           </div>
+
+          {/* Group Members List */}
+          {chat.isGroup && (
+            <div className="rounded-2xl bg-[var(--bg-card)] p-3 space-y-2">
+              <div className="flex items-center justify-between px-1">
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--ink-secondary)]">
+                  <Users size={14} />
+                  <span>{chat.memberProfiles?.length ?? chat.participants.length} members</span>
+                </span>
+                {onAddMembers && availableToAdd.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAddingOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-peach)] px-2.5 py-1 text-[11.5px] font-bold text-[var(--ink-brand)] pressable"
+                  >
+                    <UserPlus size={12} />
+                    <span>{addingOpen ? 'Done' : 'Add'}</span>
+                  </button>
+                )}
+              </div>
+
+              {addingOpen && availableToAdd.length > 0 && (
+                <div className="rounded-xl bg-[var(--bg-surface)] p-2 space-y-1 ring-1 ring-[var(--border-subtle)]">
+                  <p className="px-2 pt-1 text-[11px] font-bold text-[var(--ink-muted)]">
+                    Tap to add to this group
+                  </p>
+                  {availableToAdd.map((f) => (
+                    <button
+                      key={f.uid}
+                      type="button"
+                      disabled={busy === 'add'}
+                      onClick={async () => {
+                        if (!onAddMembers) return;
+                        setBusy('add');
+                        setErrorMsg(null);
+                        try {
+                          await onAddMembers([f]);
+                          onToast(`Added ${f.name} to ${chat.name}`);
+                        } catch (err) {
+                          setErrorMsg(
+                            err instanceof Error ? err.message : 'Could not add member.'
+                          );
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left hover:bg-[var(--bg-peach)] pressable"
+                    >
+                      <Avatar src={f.avatar} name={f.name} size={32} />
+                      <span className="min-w-0 flex-1 text-[13px] font-bold text-[var(--ink-primary)] truncate">
+                        {f.name}
+                      </span>
+                      <UserPlus size={14} className="text-[var(--accent)] shrink-0" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <ul className="divide-y divide-[var(--border-subtle)]">
+                {(chat.memberProfiles ?? []).map((m) => {
+                  const isAdmin = Boolean(chat.admins?.includes(m.uid));
+                  const isMe = m.uid === myUid;
+                  return (
+                    <li key={m.uid} className="flex items-center gap-2.5 py-2 px-1">
+                      <Avatar src={m.avatar} name={m.name} size={36} />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13.5px] font-bold text-[var(--ink-primary)] truncate">
+                          {m.name} {isMe ? '(You)' : ''}
+                        </div>
+                        <div className="text-[11.5px] text-[var(--ink-secondary)] truncate">
+                          {m.handle}
+                        </div>
+                      </div>
+                      {isAdmin && (
+                        <span className="rounded-full bg-[var(--bg-peach)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--ink-brand)] shrink-0">
+                          Admin
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
 
           {/* Quick Actions */}
           <div className="grid grid-cols-3 gap-2">
@@ -289,12 +399,14 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
                 className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-left text-[14.5px] font-bold text-[var(--danger)] hover:opacity-90 pressable"
               >
                 <UserMinus size={19} className="shrink-0" />
-                <span>{chat.isGroup ? 'Delete group chat' : 'Remove friend & delete chat'}</span>
+                <span>{chat.isGroup ? 'Leave group' : 'Remove friend & delete chat'}</span>
               </button>
             ) : (
               <div className="rounded-2xl bg-[var(--bg-danger-soft)] p-3.5 space-y-2.5">
                 <p className="text-[13px] font-bold text-[var(--danger)]">
-                  Remove {displayName} from your friends list and permanently delete this chat?
+                  {chat.isGroup
+                    ? `Leave "${displayName}"? You will stop receiving messages from this group.`
+                    : `Remove ${displayName} from your friends list and permanently delete this chat?`}
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
@@ -325,7 +437,7 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--danger)] py-2 text-[13px] font-bold text-white disabled:opacity-60"
                   >
                     {busy === 'remove' && <Loader2 size={14} className="animate-spin" />}
-                    <span>Remove</span>
+                    <span>{chat.isGroup ? 'Leave' : 'Remove'}</span>
                   </button>
                 </div>
               </div>
