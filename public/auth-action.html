@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Textify · Account Verification &amp; Password Reset</title>
+    <meta name="theme-color" content="#FFFBF6" />
+    <style>
+      :root {
+        --bg: #fffbf6;
+        --card: #ffffff;
+        --soft: #f8f3ee;
+        --peach: #fcebd8;
+        --brand: #501b00;
+        --ink: #24160e;
+        --muted: #68594f;
+        --accent: #ef8826;
+        --accent-hover: #df7918;
+        --danger: #c93b32;
+        --danger-soft: #fdeeee;
+        --ok: #24b452;
+        --ok-soft: #e9f9ef;
+        --border: #ede4da;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: var(--bg);
+        color: var(--ink);
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 16px;
+        position: relative;
+        overflow-x: hidden;
+      }
+      .wave-top {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 240px;
+        opacity: 0.9;
+        pointer-events: none;
+      }
+      .wave-bot {
+        position: fixed;
+        bottom: 0;
+        right: 0;
+        width: 260px;
+        opacity: 0.9;
+        pointer-events: none;
+      }
+      .card {
+        position: relative;
+        z-index: 2;
+        width: 100%;
+        max-width: 400px;
+        background: var(--card);
+        border-radius: 28px;
+        padding: 32px 24px;
+        box-shadow: 0 20px 50px -18px rgba(80, 27, 0, 0.16);
+        border: 1px solid #efe7de;
+        text-align: center;
+      }
+      .logo-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 18px;
+      }
+      .logo-text {
+        font-size: 28px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        color: var(--brand);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 22px;
+        font-weight: 800;
+        color: var(--brand);
+        letter-spacing: -0.02em;
+      }
+      p.sub {
+        margin: 0 0 20px;
+        font-size: 14px;
+        line-height: 1.5;
+        color: var(--muted);
+      }
+      .field {
+        position: relative;
+        text-align: left;
+        margin-bottom: 12px;
+      }
+      label {
+        display: block;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+      input[type='password'],
+      input[type='text'] {
+        width: 100%;
+        padding: 13px 44px 13px 14px;
+        border-radius: 14px;
+        border: 1px solid var(--border);
+        background: var(--soft);
+        font-size: 15px;
+        color: var(--ink);
+        outline: none;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      }
+      input:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px rgba(239, 136, 38, 0.18);
+      }
+      .eye {
+        position: absolute;
+        right: 10px;
+        bottom: 9px;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 700;
+        padding: 4px 6px;
+        cursor: pointer;
+      }
+      .btn {
+        width: 100%;
+        border: none;
+        border-radius: 16px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 15.5px;
+        font-weight: 800;
+        padding: 14px 18px;
+        margin-top: 8px;
+        cursor: pointer;
+        box-shadow: 0 10px 24px -6px rgba(239, 136, 38, 0.45);
+        transition: background 0.15s ease, opacity 0.15s ease;
+      }
+      .btn:hover {
+        background: var(--accent-hover);
+      }
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 64px;
+        height: 64px;
+        border-radius: 20px;
+        margin: 0 auto 14px;
+        font-size: 30px;
+      }
+      .badge.ok {
+        background: var(--ok-soft);
+        color: var(--ok);
+      }
+      .badge.err {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+      .badge.load {
+        background: var(--peach);
+        color: var(--accent);
+      }
+      .msg {
+        border-radius: 12px;
+        padding: 10px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        margin: 12px 0 6px;
+        text-align: left;
+      }
+      .msg.err {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+      .msg.ok {
+        background: var(--ok-soft);
+        color: #167a36;
+      }
+      .strength {
+        height: 5px;
+        border-radius: 999px;
+        background: var(--peach);
+        margin-top: 6px;
+        overflow: hidden;
+      }
+      .strength > div {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        transition: width 0.2s ease, background 0.2s ease;
+      }
+      .spinner {
+        width: 28px;
+        height: 28px;
+        border: 3px solid var(--peach);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.7s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .foot {
+        margin-top: 18px;
+        font-size: 12px;
+        color: #8a7b70;
+      }
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <svg class="wave-top" viewBox="0 0 260 200" fill="none" aria-hidden="true">
+      <path d="M0 0H240C180 42 135 100 0 185V0Z" fill="#fdefe0" />
+      <path d="M0 0H145C108 32 76 74 0 132V0Z" fill="#f6c792" opacity="0.5" />
+    </svg>
+    <svg class="wave-bot" viewBox="0 0 260 200" fill="none" aria-hidden="true">
+      <path d="M260 200H18C76 154 126 102 260 15V200Z" fill="#fdefe0" />
+      <path d="M260 200H116C152 168 188 122 260 66V200Z" fill="#f6c792" opacity="0.5" />
+    </svg>
+
+    <main class="card">
+      <div class="logo-wrap">
+        <svg width="42" height="42" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M27 12h17c7.732 0 14 6.268 14 14v9c0 6-3.7 11.1-9 13.1V40c0-8.284-6.716-15-15-15H17.5C18.5 17.7 22.3 12 27 12Z" fill="#EF8826" />
+          <path d="M18 22h18c7.18 0 13 5.82 13 13v4c0 7.18-5.82 13-13 13H23l-9.5 6.5c-1.33.91-3.13-.04-3.13-1.65V35c0-7.18 5.82-13 13-13Z" fill="#FFFBF6" stroke="#501B00" stroke-width="5.2" stroke-linejoin="round" />
+          <circle cx="22.5" cy="37" r="3" fill="#501B00" />
+          <circle cx="30.5" cy="37" r="3" fill="#501B00" />
+          <circle cx="38.5" cy="37" r="3" fill="#501B00" />
+        </svg>
+        <span class="logo-text">Textify</span>
+      </div>
+
+      <section id="view-loading">
+        <div class="badge load"><div class="spinner"></div></div>
+        <h1>Checking your link…</h1>
+        <p class="sub">Please wait a moment while we verify this Textify security link.</p>
+      </section>
+
+      <section id="view-reset" class="hidden">
+        <h1>Reset your password</h1>
+        <p class="sub" id="reset-email-sub">Choose a strong new password for your Textify account.</p>
+
+        <form id="reset-form">
+          <div class="field">
+            <label for="new-pass">New password</label>
+            <input id="new-pass" type="password" minlength="6" required placeholder="At least 6 characters" autocomplete="new-password" />
+            <button type="button" class="eye" id="toggle-pass">Show</button>
+            <div class="strength"><div id="strength-bar"></div></div>
+          </div>
+
+          <div class="field">
+            <label for="confirm-pass">Confirm password</label>
+            <input id="confirm-pass" type="password" minlength="6" required placeholder="Type password again" autocomplete="new-password" />
+          </div>
+
+          <div id="reset-msg" class="msg err hidden"></div>
+
+          <button type="submit" class="btn" id="reset-submit">Update password</button>
+        </form>
+      </section>
+
+      <section id="view-success" class="hidden">
+        <div class="badge ok">✓</div>
+        <h1 id="ok-title">All done!</h1>
+        <p class="sub" id="ok-sub">You can now return to the Textify app and continue.</p>
+      </section>
+
+      <section id="view-error" class="hidden">
+        <div class="badge err">!</div>
+        <h1 id="err-title">Link expired or invalid</h1>
+        <p class="sub" id="err-sub">Please request a new email inside the Textify app and open the latest link.</p>
+      </section>
+
+      <div class="foot">Simple. Private. Fast. · Textify Security</div>
+    </main>
+
+    <script type="module">
+      import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+      import {
+        applyActionCode,
+        checkActionCode,
+        confirmPasswordReset,
+        getAuth,
+        verifyPasswordResetCode,
+      } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+
+      const firebaseConfig = {
+        apiKey: 'AIzaSyC8XRMNnmz8P7P4tgzedy639qDBZtBZPY0',
+        authDomain: 'textify-9ba00.firebaseapp.com',
+        projectId: 'textify-9ba00',
+        storageBucket: 'textify-9ba00.firebasestorage.app',
+        messagingSenderId: '994795594431',
+        appId: '1:994795594431:web:4c297a4b80b88858c59c0a',
+      };
+
+      const params = new URLSearchParams(window.location.search);
+      const mode = params.get('mode');
+      const oobCode = params.get('oobCode');
+
+      const show = (id) => {
+        ['view-loading', 'view-reset', 'view-success', 'view-error'].forEach((k) => {
+          document.getElementById(k).classList.toggle('hidden', k !== id);
+        });
+      };
+
+      const showError = (title, sub) => {
+        document.getElementById('err-title').textContent = title;
+        document.getElementById('err-sub').textContent = sub;
+        show('view-error');
+      };
+
+      const showSuccess = (title, sub) => {
+        document.getElementById('ok-title').textContent = title;
+        document.getElementById('ok-sub').textContent = sub;
+        show('view-success');
+      };
+
+      if (!mode || !oobCode) {
+        showError('Missing security code', 'Open this page directly from the link in your Textify email.');
+      } else {
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+
+        try {
+          if (mode === 'resetPassword') {
+            const email = await verifyPasswordResetCode(auth, oobCode);
+            document.getElementById('reset-email-sub').textContent =
+              `Set a new password for ${email}.`;
+            show('view-reset');
+
+            const newPass = document.getElementById('new-pass');
+            const confirmPass = document.getElementById('confirm-pass');
+            const strengthBar = document.getElementById('strength-bar');
+            const msgBox = document.getElementById('reset-msg');
+            const submitBtn = document.getElementById('reset-submit');
+            const toggleBtn = document.getElementById('toggle-pass');
+
+            toggleBtn.addEventListener('click', () => {
+              const showText = newPass.type === 'password';
+              newPass.type = showText ? 'text' : 'password';
+              confirmPass.type = showText ? 'text' : 'password';
+              toggleBtn.textContent = showText ? 'Hide' : 'Show';
+            });
+
+            newPass.addEventListener('input', () => {
+              const v = newPass.value;
+              let score = 0;
+              if (v.length >= 6) score += 35;
+              if (v.length >= 10) score += 20;
+              if (/[0-9]/.test(v)) score += 20;
+              if (/[^A-Za-z0-9]/.test(v) || /[A-Z]/.test(v)) score += 25;
+              strengthBar.style.width = `${Math.min(100, score)}%`;
+              strengthBar.style.background =
+                score >= 75 ? '#24b452' : score >= 50 ? '#ef8826' : '#c93b32';
+            });
+
+            document.getElementById('reset-form').addEventListener('submit', async (e) => {
+              e.preventDefault();
+              msgBox.classList.add('hidden');
+              if (newPass.value.length < 6) {
+                msgBox.textContent = 'Password must be at least 6 characters.';
+                msgBox.classList.remove('hidden');
+                return;
+              }
+              if (newPass.value !== confirmPass.value) {
+                msgBox.textContent = 'Passwords do not match.';
+                msgBox.classList.remove('hidden');
+                return;
+              }
+              submitBtn.disabled = true;
+              submitBtn.textContent = 'Updating…';
+              try {
+                await confirmPasswordReset(auth, oobCode, newPass.value);
+                showSuccess(
+                  'Password updated!',
+                  `Your password for ${email} has been changed. Return to Textify and log in with your new password.`
+                );
+              } catch (err) {
+                msgBox.textContent =
+                  err && err.code === 'auth/weak-password'
+                    ? 'Please pick a stronger password (6+ characters).'
+                    : 'This reset link expired or was already used. Request a new one in Textify.';
+                msgBox.classList.remove('hidden');
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Update password';
+              }
+            });
+          } else if (mode === 'verifyEmail') {
+            await applyActionCode(auth, oobCode);
+            showSuccess(
+              'Email verified!',
+              'Your email is confirmed. Return to Textify and tap "I\'ve verified — Continue".'
+            );
+          } else if (mode === 'recoverEmail') {
+            const info = await checkActionCode(auth, oobCode);
+            await applyActionCode(auth, oobCode);
+            showSuccess(
+              'Email restored!',
+              `Your account email (${info.data.email || ''}) has been recovered. Open Textify to sign in.`
+            );
+          } else {
+            showError('Unsupported action', 'Please open the latest link from your Textify email.');
+          }
+        } catch {
+          showError(
+            'Link expired or already used',
+            'Request a fresh verification or password reset email from the Textify app.'
+          );
+        }
+      }
+    </script>
+  </body>
+</html>

@@ -1,10 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import {
   Camera,
   Copy,
   ImageUp,
   Loader2,
+  MessageSquareText,
+  RotateCcw,
   ScanLine,
   Search,
   UserPlus,
@@ -16,16 +18,24 @@ import { Avatar } from './Avatar';
 
 interface QrModalProps {
   profile: UserProfile;
+  existingFriendUids?: string[];
   onFindUser: (query: string) => Promise<ParticipantProfile | null>;
   onAddFriend: (friend: ParticipantProfile) => Promise<void>;
+  onOpenExistingChat?: (peerUid: string) => void;
   onClose: () => void;
   onToast: (msg: string) => void;
 }
 
+type BarcodeDetectorLike = {
+  detect: (source: HTMLVideoElement | HTMLCanvasElement) => Promise<Array<{ rawValue?: string }>>;
+};
+
 export const QrModal: React.FC<QrModalProps> = ({
   profile,
+  existingFriendUids = [],
   onFindUser,
   onAddFriend,
+  onOpenExistingChat,
   onClose,
   onToast,
 }) => {
@@ -35,90 +45,187 @@ export const QrModal: React.FC<QrModalProps> = ({
   const [adding, setAdding] = useState(false);
   const [foundUser, setFoundUser] = useState<ParticipantProfile | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const rafRef = useRef<number | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const scanSessionRef = useRef(0);
   const imgInputRef = useRef<HTMLInputElement>(null);
 
   const qrPayload = `textify://add/${profile.uid}`;
 
-  const stopCamera = () => {
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
+  // Instant non-blocking camera shutdown: flip UI first, then release hardware tracks asynchronously
+  const stopCamera = useCallback(() => {
+    scanSessionRef.current += 1;
+    if (scanTimerRef.current !== null) {
+      window.clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = null;
     }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+    const video = videoRef.current;
+    if (video) {
+      try {
+        video.pause();
+      } catch {
+        // Ignore
+      }
+      video.srcObject = null;
     }
+    const stream = streamRef.current;
+    streamRef.current = null;
+    setCameraStarting(false);
     setCameraActive(false);
-  };
+    if (stream) {
+      window.setTimeout(() => {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // Ignore
+          }
+        });
+      }, 0);
+    }
+  }, []);
 
   useEffect(() => {
     return () => stopCamera();
-  }, []);
+  }, [stopCamera]);
 
   useEffect(() => {
     if (tab !== 'scan') stopCamera();
     setErrorMsg(null);
-  }, [tab]);
+  }, [tab, stopCamera]);
 
-  const handleLookup = async (raw: string) => {
-    const clean = raw.trim();
-    if (!clean) return;
-    setSearching(true);
-    setErrorMsg(null);
-    setFoundUser(null);
-    try {
-      const user = await onFindUser(clean);
-      if (!user) {
-        setErrorMsg('No Textify user found for that QR code or handle.');
-      } else if (user.uid === profile.uid) {
-        setErrorMsg("That's your own Textify account!");
-      } else {
-        setFoundUser(user);
+  const handleLookup = useCallback(
+    async (raw: string) => {
+      const clean = raw.trim();
+      if (!clean) return;
+      setSearching(true);
+      setErrorMsg(null);
+      setFoundUser(null);
+      try {
+        const user = await onFindUser(clean);
+        if (!user) {
+          setErrorMsg('No Textify user found for that QR code or handle.');
+        } else if (user.uid === profile.uid) {
+          setErrorMsg("That's your own Textify account!");
+        } else {
+          setFoundUser(user);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Lookup failed. Check connection.');
+      } finally {
+        setSearching(false);
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lookup failed. Check connection.');
-    } finally {
-      setSearching(false);
-    }
-  };
+    },
+    [onFindUser, profile.uid]
+  );
 
   const startCamera = async () => {
+    if (cameraStarting || cameraActive) return;
     setCameraError(null);
     setErrorMsg(null);
+    setFoundUser(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError('Camera API unavailable here. Upload a QR image or type a @username.');
       return;
     }
+
+    const sessionId = ++scanSessionRef.current;
+    setCameraStarting(true);
+
     try {
+      // Lightweight resolution opens MUCH faster on Android WebView than default 1080p/4K
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 15, max: 24 },
+        },
         audio: false,
       });
+
+      // If user pressed Stop / closed modal while camera was starting, release immediately
+      if (scanSessionRef.current !== sessionId) {
+        window.setTimeout(() => stream.getTracks().forEach((t) => t.stop()), 0);
+        return;
+      }
+
       streamRef.current = stream;
+      setCameraStarting(false);
       setCameraActive(true);
+
       const video = videoRef.current;
       if (video) {
         video.srcObject = stream;
-        await video.play();
+        void video.play().catch(() => {});
       }
-      const scanLoop = () => {
+
+      // Prefer hardware-accelerated native BarcodeDetector when available in Android WebView
+      let detector: BarcodeDetectorLike | null = null;
+      const BD = (
+        window as unknown as {
+          BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike;
+        }
+      ).BarcodeDetector;
+      if (BD) {
+        try {
+          detector = new BD({ formats: ['qr_code'] });
+        } catch {
+          detector = null;
+        }
+      }
+
+      const scheduleNext = () => {
+        if (scanSessionRef.current !== sessionId) return;
+        scanTimerRef.current = window.setTimeout(() => void tick(), 140);
+      };
+
+      const tick = async () => {
+        if (scanSessionRef.current !== sessionId) return;
         const v = videoRef.current;
+        if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
+          scheduleNext();
+          return;
+        }
+
+        // Fast path: native BarcodeDetector
+        if (detector) {
+          try {
+            const codes = await detector.detect(v);
+            if (scanSessionRef.current !== sessionId) return;
+            const raw = codes?.[0]?.rawValue;
+            if (raw) {
+              stopCamera();
+              void handleLookup(raw);
+              return;
+            }
+          } catch {
+            detector = null;
+          }
+        }
+
+        // Fallback: downscaled 320px canvas + throttled jsQR (~2–4ms per scan instead of 100ms+)
         const c = canvasRef.current;
-        if (v && c && v.readyState >= v.HAVE_ENOUGH_DATA) {
-          c.width = v.videoWidth;
-          c.height = v.videoHeight;
-          const ctx = c.getContext('2d');
+        if (c) {
+          const targetW = Math.min(320, v.videoWidth);
+          const targetH = Math.max(1, Math.round((v.videoHeight / v.videoWidth) * targetW));
+          if (c.width !== targetW || c.height !== targetH) {
+            c.width = targetW;
+            c.height = targetH;
+          }
+          const ctx = c.getContext('2d', { willReadFrequently: true });
           if (ctx) {
-            ctx.drawImage(v, 0, 0, c.width, c.height);
-            const imgData = ctx.getImageData(0, 0, c.width, c.height);
-            const decoded = jsQR(imgData.data, imgData.width, imgData.height);
+            ctx.drawImage(v, 0, 0, targetW, targetH);
+            const imgData = ctx.getImageData(0, 0, targetW, targetH);
+            const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
+              inversionAttempts: 'dontInvert',
+            });
             if (decoded?.data) {
               stopCamera();
               void handleLookup(decoded.data);
@@ -126,12 +233,15 @@ export const QrModal: React.FC<QrModalProps> = ({
             }
           }
         }
-        rafRef.current = requestAnimationFrame(scanLoop);
+        scheduleNext();
       };
-      rafRef.current = requestAnimationFrame(scanLoop);
+
+      scanTimerRef.current = window.setTimeout(() => void tick(), 180);
     } catch {
-      setCameraError('Camera permission denied. Upload a QR screenshot or enter @username.');
-      stopCamera();
+      if (scanSessionRef.current === sessionId) {
+        setCameraError('Camera permission denied or busy. Pick a QR photo or type @username.');
+        stopCamera();
+      }
     }
   };
 
@@ -139,16 +249,19 @@ export const QrModal: React.FC<QrModalProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    stopCamera();
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
+        const maxDim = 720;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
         const c = document.createElement('canvas');
-        c.width = img.width;
-        c.height = img.height;
+        c.width = Math.max(1, Math.round(img.width * scale));
+        c.height = Math.max(1, Math.round(img.height * scale));
         const ctx = c.getContext('2d');
         if (!ctx) return;
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
         const data = ctx.getImageData(0, 0, c.width, c.height);
         const code = jsQR(data.data, data.width, data.height);
         if (code?.data) {
@@ -161,6 +274,8 @@ export const QrModal: React.FC<QrModalProps> = ({
     };
     reader.readAsDataURL(file);
   };
+
+  const alreadyFriend = foundUser ? existingFriendUids.includes(foundUser.uid) : false;
 
   return (
     <div
@@ -212,7 +327,7 @@ export const QrModal: React.FC<QrModalProps> = ({
                 : 'text-[var(--ink-secondary)]'
             }`}
           >
-            Scan & Add
+            Scan &amp; Add
           </button>
         </div>
 
@@ -226,7 +341,7 @@ export const QrModal: React.FC<QrModalProps> = ({
               {profile.username}
             </div>
             <p className="mt-2 text-[12px] text-[var(--ink-muted)] max-w-[260px]">
-              Friends can scan this QR code from their Textify app to add you instantly.
+              Friends can scan this QR code from their Textify app to see your profile and add you.
             </p>
             <div className="mt-4 flex w-full gap-2">
               <button
@@ -242,6 +357,98 @@ export const QrModal: React.FC<QrModalProps> = ({
               </button>
             </div>
           </div>
+        ) : foundUser ? (
+          /* Full Friend Profile Preview BEFORE adding */
+          <div className="flex flex-col items-center text-center rounded-3xl bg-[var(--bg-card)] p-5 ring-1 ring-[var(--border-subtle)] space-y-3">
+            <Avatar
+              src={foundUser.avatar}
+              name={foundUser.name}
+              size={88}
+              online={Boolean(foundUser.online)}
+              ring
+            />
+            <div>
+              <h3 className="text-[20px] font-extrabold text-[var(--ink-primary)] leading-tight">
+                {foundUser.name}
+              </h3>
+              <p className="text-[13.5px] font-semibold text-[var(--ink-secondary)] mt-0.5">
+                {foundUser.handle}
+              </p>
+            </div>
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-semibold text-[var(--ink-secondary)]">
+              {foundUser.online && (
+                <span className="h-2 w-2 rounded-full bg-[var(--online)]" aria-hidden="true" />
+              )}
+              <span>{foundUser.online ? 'Online now' : foundUser.lastSeen || 'Offline'}</span>
+            </div>
+            {foundUser.bio && (
+              <p className="text-[13px] text-[var(--ink-secondary)] max-w-[260px] leading-snug">
+                {foundUser.bio}
+              </p>
+            )}
+
+            {errorMsg && (
+              <p className="text-[12.5px] font-semibold text-[var(--danger)]">{errorMsg}</p>
+            )}
+
+            <div className="w-full space-y-2 pt-1">
+              {alreadyFriend && onOpenExistingChat ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenExistingChat(foundUser.uid);
+                    onClose();
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] py-3 text-[14.5px] font-bold text-white shadow-[var(--shadow-fab)] pressable"
+                >
+                  <MessageSquareText size={17} />
+                  <span>Already friends — Open chat</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={adding}
+                  onClick={async () => {
+                    setAdding(true);
+                    setErrorMsg(null);
+                    try {
+                      await onAddFriend(foundUser);
+                      onClose();
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error
+                          ? err.message
+                          : 'Could not add friend. Check connection and try again.'
+                      );
+                    } finally {
+                      setAdding(false);
+                    }
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] py-3 text-[14.5px] font-bold text-white shadow-[var(--shadow-fab)] disabled:opacity-60 pressable"
+                >
+                  {adding ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : (
+                    <UserPlus size={17} />
+                  )}
+                  <span>{adding ? 'Adding friend…' : 'Add friend'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={adding}
+                onClick={() => {
+                  setFoundUser(null);
+                  setErrorMsg(null);
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-2xl bg-[var(--bg-peach)] py-2.5 text-[13.5px] font-bold text-[var(--ink-brand)] pressable"
+              >
+                <RotateCcw size={14} />
+                <span>Cancel / Scan another</span>
+              </button>
+            </div>
+          </div>
         ) : (
           <div className="space-y-3.5">
             {/* Live Camera Scanner Box */}
@@ -253,13 +460,14 @@ export const QrModal: React.FC<QrModalProps> = ({
                 className={`w-full h-full object-cover ${cameraActive ? 'block' : 'hidden'}`}
               />
               <canvas ref={canvasRef} className="hidden" />
-              {!cameraActive && (
+
+              {!cameraActive && !cameraStarting && (
                 <div className="flex flex-col items-center text-center px-5 gap-3">
                   <div className="w-16 h-16 rounded-2xl bg-[var(--bg-peach)] text-[var(--accent)] flex items-center justify-center">
                     <ScanLine size={32} strokeWidth={1.8} />
                   </div>
                   <p className="text-[13px] text-[var(--ink-secondary)]">
-                    Point your camera at a friend's Textify QR code or pick a screenshot.
+                    Point your camera at a friend's QR code — you'll preview their profile before adding.
                   </p>
                   <div className="flex flex-wrap justify-center gap-2">
                     <button
@@ -281,17 +489,34 @@ export const QrModal: React.FC<QrModalProps> = ({
                   </div>
                 </div>
               )}
-              {cameraActive && (
-                <div className="pointer-events-none absolute inset-6 rounded-2xl border-2 border-[var(--accent)] shadow-[0_0_0_999px_rgba(0,0,0,0.3)]" />
+
+              {cameraStarting && (
+                <div className="flex flex-col items-center gap-2.5 px-5 text-center">
+                  <Loader2 size={30} className="animate-spin text-[var(--accent)]" />
+                  <p className="text-[13px] font-semibold text-[var(--ink-secondary)]">
+                    Opening camera…
+                  </p>
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="mt-1 rounded-full bg-[var(--bg-peach)] px-4 py-1.5 text-[12px] font-bold text-[var(--ink-brand)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
               )}
+
               {cameraActive && (
-                <button
-                  type="button"
-                  onClick={stopCamera}
-                  className="absolute bottom-3 rounded-full bg-black/70 px-4 py-1.5 text-[12px] font-bold text-white"
-                >
-                  Stop camera
-                </button>
+                <>
+                  <div className="pointer-events-none absolute inset-6 rounded-2xl border-2 border-[var(--accent)] shadow-[0_0_0_999px_rgba(0,0,0,0.3)]" />
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="absolute bottom-3 rounded-full bg-black/75 px-5 py-1.5 text-[12.5px] font-bold text-white pressable"
+                  >
+                    Stop camera
+                  </button>
+                </>
               )}
             </div>
 
@@ -313,6 +538,7 @@ export const QrModal: React.FC<QrModalProps> = ({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                stopCamera();
                 void handleLookup(manualQuery);
               }}
               className="flex items-center gap-2"
@@ -336,48 +562,17 @@ export const QrModal: React.FC<QrModalProps> = ({
               </button>
             </form>
 
+            {searching && (
+              <div className="flex items-center justify-center gap-2 py-2 text-[12.5px] font-semibold text-[var(--ink-secondary)]">
+                <Loader2 size={14} className="animate-spin text-[var(--accent)]" />
+                <span>Looking up profile…</span>
+              </div>
+            )}
+
             {errorMsg && (
               <p className="text-[12.5px] font-semibold text-[var(--danger)] text-center">
                 {errorMsg}
               </p>
-            )}
-
-            {foundUser && (
-              <div className="flex items-center gap-3 rounded-2xl bg-[var(--bg-peach)] p-3">
-                <Avatar src={foundUser.avatar} name={foundUser.name} size={46} />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[15px] font-bold text-[var(--ink-brand)] truncate">
-                    {foundUser.name}
-                  </div>
-                  <div className="text-[12.5px] text-[var(--ink-secondary)] truncate">
-                    {foundUser.handle}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={adding}
-                  onClick={async () => {
-                    setAdding(true);
-                    setErrorMsg(null);
-                    try {
-                      await onAddFriend(foundUser);
-                      onClose();
-                    } catch (err) {
-                      setErrorMsg(
-                        err instanceof Error
-                          ? err.message
-                          : 'Could not add friend. Check connection and try again.'
-                      );
-                    } finally {
-                      setAdding(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-3.5 py-2 text-[12.5px] font-bold text-white shadow-sm disabled:opacity-60 pressable"
-                >
-                  {adding ? <Loader2 size={14} className="animate-spin" /> : <UserPlus size={14} />}
-                  <span>{adding ? 'Adding…' : 'Add'}</span>
-                </button>
-              </div>
             )}
           </div>
         )}
