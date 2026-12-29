@@ -2,14 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, isFirebaseConfigured } from './services/firebase';
 import {
+  addGroupMembers,
   answerLiveWebRtcCall,
   clearRemoteChat,
+  createGroupChat,
   deleteCallRecord,
   deleteCurrentAccount,
   deleteRemoteMessage,
   ensureUserProfile,
   findUserByQuery,
   isSignupInProgress,
+  leaveGroupChat,
   loginWithEmail,
   logoutUser,
   markChatDelivered,
@@ -42,6 +45,7 @@ import {
   consumePendingNotificationChatId,
   requestSystemNotificationPermission,
   showSystemNotification,
+  syncNativeStatusBar,
 } from './services/notifications';
 import type {
   ActiveCallSession,
@@ -67,6 +71,7 @@ import { MiniCallBar } from './components/MiniCallBar';
 import { IncomingCallModal } from './components/IncomingCallModal';
 import { MessageBanner, type MessageBannerData } from './components/MessageBanner';
 import { FriendProfileModal } from './components/FriendProfileModal';
+import { CreateGroupModal } from './components/CreateGroupModal';
 import { QrModal } from './components/QrScannerModal';
 import { ProfileEditModal } from './components/AppModals';
 import { Toast } from './components/Toast';
@@ -104,6 +109,7 @@ export const App: React.FC = () => {
   const prevMsgCountRef = useRef<number>(0);
 
   const [qrOpen, setQrOpen] = useState(false);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [friendProfileChatId, setFriendProfileChatId] = useState<string | null>(null);
   const [msgBanner, setMsgBanner] = useState<MessageBannerData | null>(null);
@@ -146,6 +152,7 @@ export const App: React.FC = () => {
       root.dataset.theme = dark ? 'dark' : 'light';
       const metaTheme = document.querySelector('meta[name="theme-color"]');
       if (metaTheme) metaTheme.setAttribute('content', dark ? '#16110E' : '#FFFBF6');
+      void syncNativeStatusBar(dark);
     };
     apply();
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -174,6 +181,10 @@ export const App: React.FC = () => {
         setEditProfileOpen(false);
         return true;
       }
+      if (createGroupOpen) {
+        setCreateGroupOpen(false);
+        return true;
+      }
       if (qrOpen) {
         setQrOpen(false);
         return true;
@@ -197,7 +208,7 @@ export const App: React.FC = () => {
     return () => {
       delete (window as unknown as { __textifyHandleBack?: () => boolean }).__textifyHandleBack;
     };
-  }, [friendProfileChatId, editProfileOpen, qrOpen, activeCall, route.name]);
+  }, [friendProfileChatId, editProfileOpen, createGroupOpen, qrOpen, activeCall, route.name]);
 
   // Listen to Firebase Auth state (skip racing during signUpWithEmail!)
   useEffect(() => {
@@ -813,13 +824,19 @@ export const App: React.FC = () => {
               showToast('Chat cleared');
             }}
             onDeleteChat={async (chat) => {
-              await removeFriendAndChat(profile.uid, chat.id, chat.peerUid);
-              showToast(`Deleted chat with ${chat.name}`);
+              if (chat.isGroup) {
+                await leaveGroupChat(chat.id, profile.uid);
+                showToast(`Left ${chat.name}`);
+              } else {
+                await removeFriendAndChat(profile.uid, chat.id, chat.peerUid);
+                showToast(`Deleted chat with ${chat.name}`);
+              }
             }}
             onOpenCallDetails={(callId) => setRoute({ name: 'call-details', callId })}
             onStartCall={(c) => void handleStartCall(c)}
             onOpenSettings={() => setRoute({ name: 'settings' })}
             onOpenQr={() => setQrOpen(true)}
+            onOpenNewGroup={() => setCreateGroupOpen(true)}
             onOpenNewChat={() => setQrOpen(true)}
             onMarkAllRead={() => {
               chats.forEach((c) => void markChatRead(c.id, profile.uid, settings.readReceipts));
@@ -840,14 +857,27 @@ export const App: React.FC = () => {
             onBack={() => setRoute({ name: 'home' })}
             onSendMessage={async (chatId, text) => {
               try {
-                await sendTextMessage(chatId, profile, activeChat.peerUid, text);
+                await sendTextMessage(
+                  chatId,
+                  profile,
+                  activeChat.peerUid,
+                  text,
+                  activeChat.isGroup ? activeChat.participants : undefined
+                );
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Failed to send');
               }
             }}
             onSendSticker={async (chatId, stickerId, label) => {
               try {
-                await sendStickerMessage(chatId, profile, activeChat.peerUid, stickerId, label);
+                await sendStickerMessage(
+                  chatId,
+                  profile,
+                  activeChat.peerUid,
+                  stickerId,
+                  label,
+                  activeChat.isGroup ? activeChat.participants : undefined
+                );
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Failed to send sticker');
               }
@@ -860,7 +890,8 @@ export const App: React.FC = () => {
                   profile,
                   activeChat.peerUid,
                   file,
-                  duration
+                  duration,
+                  activeChat.isGroup ? activeChat.participants : undefined
                 );
                 showToast(
                   duration
@@ -1065,15 +1096,34 @@ export const App: React.FC = () => {
           />
         )}
 
+        {createGroupOpen && profile && (
+          <CreateGroupModal
+            chats={chats}
+            onCreateGroup={async (input) => {
+              const groupId = await createGroupChat(profile, input);
+              showToast(`Created group "${input.name}"!`);
+              setRoute({ name: 'chat', chatId: groupId });
+            }}
+            onOpenAddFriend={() => setQrOpen(true)}
+            onClose={() => setCreateGroupOpen(false)}
+          />
+        )}
+
         {friendProfileChat && profile && (
           <FriendProfileModal
             chat={friendProfileChat}
+            myUid={profile.uid}
+            allChats={chats}
             isBlocked={blockedIds.includes(friendProfileChat.peerUid || friendProfileChat.id)}
             onClose={() => setFriendProfileChatId(null)}
             onMessage={() => {
               void handleOpenChat(friendProfileChat.id);
             }}
             onCall={(type) => {
+              if (friendProfileChat.isGroup) {
+                showToast('Group calls coming soon — open a member profile to call 1-on-1.');
+                return;
+              }
               setFriendProfileChatId(null);
               void handleStartCall({
                 contactId: friendProfileChat.peerUid || friendProfileChat.id,
@@ -1090,14 +1140,22 @@ export const App: React.FC = () => {
               await clearRemoteChat(friendProfileChat.id);
               showToast('Chat cleared');
             }}
+            onAddMembers={async (members) => {
+              await addGroupMembers(friendProfileChat.id, members);
+            }}
             onRemoveFriend={async () => {
               const targetChatId = friendProfileChat.id;
-              await removeFriendAndChat(profile.uid, targetChatId, friendProfileChat.peerUid);
+              if (friendProfileChat.isGroup) {
+                await leaveGroupChat(targetChatId, profile.uid);
+                showToast(`Left ${friendProfileChat.name}`);
+              } else {
+                await removeFriendAndChat(profile.uid, targetChatId, friendProfileChat.peerUid);
+                showToast(`Removed ${friendProfileChat.name}`);
+              }
               setFriendProfileChatId(null);
               if (route.name === 'chat' && route.chatId === targetChatId) {
                 setRoute({ name: 'home' });
               }
-              showToast(`Removed ${friendProfileChat.name}`);
             }}
             onToast={showToast}
           />

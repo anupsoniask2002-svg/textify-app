@@ -114,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.5 with APK & AAB
+      - name: Publish GitHub Release v1.0.6 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.5
-          name: Textify v1.0.5
-          body: "Textify v1.0.5 — Replaced default Capacitor blue-X cold launch splash with warm cream Textify splash, clean unobstructed video call dock (tap video to toggle), WhatsApp-style hold-to-delete message & Home chat sheets, multi-line Enter composer, categorized Emoji keyboard + custom My Packs, Screen Share in Voice & Video calls (WebRTC renegotiation), and pro waveform VoiceMessagePlayer."
+          tag_name: v1.0.6
+          name: Textify v1.0.6
+          body: "Textify v1.0.6 — Fixed squeezed cold-launch splash logo via aspect-locked layer-list drawable, crisp dark/light status bar icons via EdgeToEdge SystemBarStyle + dynamic native sync, always-visible pill search bar on Home, warm peach HomeWallpaperWaves background, and full Group Creation & Group Chat (create, send to all members, member list, add members, leave group)."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
