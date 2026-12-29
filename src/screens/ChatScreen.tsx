@@ -46,6 +46,8 @@ interface ChatScreenProps {
   onStartCall: (type: CallType) => void;
   onViewCallInfo: () => void;
   onViewProfile: () => void;
+  onTypingChange?: (chatId: string, isTyping: boolean) => void;
+  peerTyping?: boolean;
   onToast: (msg: string) => void;
   hasMiniCallBar?: boolean;
 }
@@ -65,6 +67,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onStartCall,
   onViewCallInfo,
   onViewProfile,
+  onTypingChange,
+  peerTyping = false,
   onToast,
   hasMiniCallBar = false,
 }) => {
@@ -86,16 +90,38 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordStartRef = useRef<number>(0);
+  const lastTypingPingRef = useRef<number>(0);
+  const typingIdleTimerRef = useRef<number | null>(null);
+  const isTypingSentRef = useRef<boolean>(false);
+
+  const stopTypingNow = () => {
+    if (typingIdleTimerRef.current !== null) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+    if (isTypingSentRef.current) {
+      isTypingSentRef.current = false;
+      lastTypingPingRef.current = 0;
+      onTypingChange?.(chat.id, false);
+    }
+  };
 
   useEffect(() => {
     return () => {
+      if (typingIdleTimerRef.current !== null) {
+        window.clearTimeout(typingIdleTimerRef.current);
+      }
+      if (isTypingSentRef.current) {
+        onTypingChange?.(chat.id, false);
+        isTypingSentRef.current = false;
+      }
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.onstop = null;
         mediaRecorderRef.current.stop();
       }
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [chat.id]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -117,10 +143,32 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         ? 'text-[16.5px]'
         : 'text-[15px]';
 
+  const handleDraftChange = (value: string) => {
+    setDraft(value);
+    if (!onTypingChange || chat.peerDeleted) return;
+    if (!value.trim()) {
+      stopTypingNow();
+      return;
+    }
+    const now = Date.now();
+    if (!isTypingSentRef.current || now - lastTypingPingRef.current > 2200) {
+      isTypingSentRef.current = true;
+      lastTypingPingRef.current = now;
+      onTypingChange(chat.id, true);
+    }
+    if (typingIdleTimerRef.current !== null) {
+      window.clearTimeout(typingIdleTimerRef.current);
+    }
+    typingIdleTimerRef.current = window.setTimeout(() => {
+      stopTypingNow();
+    }, 3200);
+  };
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = draft.trim();
     if (!text) return;
+    stopTypingNow();
     void onSendMessage(chat.id, text);
     setDraft('');
     setPickerOpen(false);
@@ -291,15 +339,28 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               {chat.name}
             </h2>
             <div className="flex items-center gap-1.5 mt-0.5">
-              {chat.online && !chat.isGroup && (
-                <span
-                  className="inline-block w-2 h-2 rounded-full bg-[var(--online)]"
-                  aria-hidden="true"
-                />
+              {peerTyping && !chat.peerDeleted ? (
+                <span className="inline-flex items-center gap-1 text-[12px] font-bold text-[var(--accent)]">
+                  <span>typing</span>
+                  <span className="inline-flex items-center gap-[2px]" aria-hidden="true">
+                    <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" />
+                    <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" style={{ animationDelay: '0.15s' }} />
+                    <span className="typing-dot h-1 w-1 rounded-full bg-[var(--accent)]" style={{ animationDelay: '0.3s' }} />
+                  </span>
+                </span>
+              ) : (
+                <>
+                  {chat.online && !chat.isGroup && (
+                    <span
+                      className="inline-block w-2 h-2 rounded-full bg-[var(--online)]"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="text-[12px] font-medium text-[var(--ink-secondary)] truncate">
+                    {chat.isGroup ? chat.lastSeen : chat.online ? 'Online' : chat.lastSeen}
+                  </span>
+                </>
               )}
-              <span className="text-[12px] font-medium text-[var(--ink-secondary)] truncate">
-                {chat.isGroup ? chat.lastSeen : chat.online ? 'Online' : chat.lastSeen}
-              </span>
             </div>
           </div>
         </button>
@@ -876,7 +937,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <input
               type="text"
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => handleDraftChange(e.target.value)}
+              onBlur={stopTypingNow}
               placeholder="Message..."
               className="min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
             />
