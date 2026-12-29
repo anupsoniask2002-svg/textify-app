@@ -6,9 +6,10 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'public/**'
+      - 'scripts/**'
       - 'package.json'
       - 'capacitor.config.ts'
-      - 'scripts/**'
       - '.github/workflows/build-android.yml'
 
 jobs:
@@ -113,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.2 with APK & AAB
+      - name: Publish GitHub Release v1.0.3 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: Textify v1.0.2
-          body: "Textify v1.0.2 — Real 4-state message ticks (Sending clock, Sent single tick, Delivered double grey ticks, Seen double orange ticks on both Home & Chat), deleted-account cleanup + in-app Delete account button + deleted peer guard, and removed Tap-to-skip & Replay Splash."
+          tag_name: v1.0.3
+          name: Textify v1.0.3
+          body: "Textify v1.0.3 — Fast QR scanner (native BarcodeDetector + lightweight camera + instant stop + Friend Profile preview before adding), snappy 650ms splash screen, Friend Profile sheet with Remove friend & delete chat, live message & call notifications (in-app banner + sound + Android heads-up notifications via TextifyNative), and branded auth-action.html password-reset/verification page template."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

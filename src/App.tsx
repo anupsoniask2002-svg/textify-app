@@ -16,6 +16,7 @@ import {
   markChatRead,
   openOrCreateDirectChat,
   reloadAndCheckVerified,
+  removeFriendAndChat,
   resendVerificationEmail,
   resetPassword,
   sendFileMessage,
@@ -35,7 +36,12 @@ import {
   type LiveCallController,
 } from './services/firebaseService';
 import { loadLocalState, saveLocalState } from './services/storage';
-import { playMessageChime, triggerHaptic } from './services/imageUtils';
+import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUtils';
+import {
+  consumePendingNotificationChatId,
+  requestSystemNotificationPermission,
+  showSystemNotification,
+} from './services/notifications';
 import type {
   ActiveCallSession,
   AppSettings,
@@ -58,6 +64,8 @@ import { CallDetailsScreen } from './screens/CallDetailsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { MiniCallBar } from './components/MiniCallBar';
 import { IncomingCallModal } from './components/IncomingCallModal';
+import { MessageBanner, type MessageBannerData } from './components/MessageBanner';
+import { FriendProfileModal } from './components/FriendProfileModal';
 import { QrModal } from './components/QrScannerModal';
 import { ProfileEditModal } from './components/AppModals';
 import { Toast } from './components/Toast';
@@ -96,7 +104,22 @@ export const App: React.FC = () => {
 
   const [qrOpen, setQrOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [friendProfileChatId, setFriendProfileChatId] = useState<string | null>(null);
+  const [msgBanner, setMsgBanner] = useState<MessageBannerData | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Refs to keep Firestore listeners stable without missing or duplicating notifications
+  const activeChatIdRef = useRef<string>('');
+  const blockedIdsRef = useRef<string[]>(blockedIds);
+  const settingsRef = useRef<AppSettings>(settings);
+  const activeCallRef = useRef<ActiveCallSession | null>(activeCall);
+  const chatsInitializedRef = useRef(false);
+  const seenChatTimesRef = useRef<Map<string, number>>(new Map());
+  const seenChatTextsRef = useRef<Map<string, string>>(new Map());
+
+  blockedIdsRef.current = blockedIds;
+  settingsRef.current = settings;
+  activeCallRef.current = activeCall;
 
   const showToast = useCallback((msg: string) => setToast(msg), []);
 
@@ -128,9 +151,23 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener('change', apply);
   }, [settings.theme]);
 
+  // Unlock Web Audio on first touch/click so chimes play reliably on Android WebView
+  useEffect(() => {
+    const onFirstGesture = () => {
+      unlockAudio();
+      window.removeEventListener('pointerdown', onFirstGesture);
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true });
+    return () => window.removeEventListener('pointerdown', onFirstGesture);
+  }, []);
+
   // Hardware Android Back button integration via MainActivity.java
   useEffect(() => {
     const handler = (): boolean => {
+      if (friendProfileChatId) {
+        setFriendProfileChatId(null);
+        return true;
+      }
       if (editProfileOpen) {
         setEditProfileOpen(false);
         return true;
@@ -158,7 +195,7 @@ export const App: React.FC = () => {
     return () => {
       delete (window as unknown as { __textifyHandleBack?: () => boolean }).__textifyHandleBack;
     };
-  }, [editProfileOpen, qrOpen, activeCall, route.name]);
+  }, [friendProfileChatId, editProfileOpen, qrOpen, activeCall, route.name]);
 
   // Listen to Firebase Auth state (skip racing during signUpWithEmail!)
   useEffect(() => {
@@ -232,15 +269,76 @@ export const App: React.FC = () => {
   // Subscribe to real-time chats, call history, and incoming WebRTC calls (verified users only)
   useEffect(() => {
     if (!profile || !emailVerified) return;
+    chatsInitializedRef.current = false;
+    seenChatTimesRef.current.clear();
+    seenChatTextsRef.current.clear();
+    requestSystemNotificationPermission();
+
     const unsubChats = subscribeChats(
       profile.uid,
       (list) => {
         setChats(list);
-        // Mark newly arrived peer messages as "delivered" even while user is on Home screen
+
+        if (!chatsInitializedRef.current) {
+          // Seed initial timestamps/texts so opening the app never replays old alerts
+          list.forEach((c) => {
+            seenChatTimesRef.current.set(c.id, c.lastMessageAt ?? 0);
+            seenChatTextsRef.current.set(c.id, c.lastMessageText || '');
+            if (
+              c.lastMessageSenderId &&
+              c.lastMessageSenderId !== profile.uid &&
+              c.lastMessageStatus === 'sent'
+            ) {
+              void markChatDelivered(c.id, profile.uid);
+            }
+          });
+          chatsInitializedRef.current = true;
+          return;
+        }
+
         list.forEach((c) => {
-          if (c.lastMessageSenderId && c.lastMessageSenderId !== profile.uid && c.lastMessageStatus === 'sent') {
+          const lastMs = c.lastMessageAt ?? 0;
+          const lastText = c.lastMessageText || '';
+          const prevMs = seenChatTimesRef.current.get(c.id) ?? 0;
+          const prevText = seenChatTextsRef.current.get(c.id) ?? '';
+          const isNewMessage =
+            Boolean(lastText) &&
+            (lastMs > prevMs || lastText !== prevText) &&
+            Boolean(c.lastMessageSenderId) &&
+            c.lastMessageSenderId !== profile.uid &&
+            !blockedIdsRef.current.includes(c.peerUid || '');
+
+          if (
+            c.lastMessageSenderId &&
+            c.lastMessageSenderId !== profile.uid &&
+            c.lastMessageStatus === 'sent'
+          ) {
             void markChatDelivered(c.id, profile.uid);
           }
+
+          if (isNewMessage && (activeChatIdRef.current !== c.id || document.hidden)) {
+            const cur = settingsRef.current;
+            playMessageChime(cur.messageSounds);
+            triggerHaptic(cur.vibration, [100, 50, 100]);
+            if (!document.hidden) {
+              setMsgBanner({
+                id: Date.now() + Math.random(),
+                chatId: c.id,
+                senderName: c.name,
+                preview: lastText,
+                avatar: c.avatar,
+              });
+            }
+            showSystemNotification({
+              title: c.name,
+              body: lastText,
+              chatId: c.id,
+              isCall: false,
+            });
+          }
+
+          seenChatTimesRef.current.set(c.id, lastMs);
+          seenChatTextsRef.current.set(c.id, lastText);
         });
       },
       (err) => showToast(`Chat sync error: ${err.message}`)
@@ -251,15 +349,24 @@ export const App: React.FC = () => {
         setIncomingCall(null);
         return;
       }
-      if (blockedIds.includes(inc.callerId)) {
+      if (blockedIdsRef.current.includes(inc.callerId)) {
         void updateCallStatus(inc.callId, 'declined', 0);
         return;
       }
-      if (activeCall && inc.callId === activeCall.callId) return;
-      if (settings.callAlerts) {
-        playMessageChime(settings.messageSounds);
-        triggerHaptic(settings.vibration, [180, 100, 180]);
+      const curCall = activeCallRef.current;
+      if (curCall && inc.callId === curCall.callId) return;
+      const cur = settingsRef.current;
+      if (cur.callAlerts) {
+        playMessageChime(cur.messageSounds);
+        triggerHaptic(cur.vibration, [180, 100, 180]);
         setIncomingCall(inc);
+        if (document.hidden) {
+          showSystemNotification({
+            title: `Incoming ${inc.type} call`,
+            body: `${inc.callerName} is calling you…`,
+            isCall: true,
+          });
+        }
       }
     });
     return () => {
@@ -267,10 +374,11 @@ export const App: React.FC = () => {
       unsubCalls();
       unsubIncoming();
     };
-  }, [profile?.uid, emailVerified, blockedIds, settings.callAlerts, settings.messageSounds, settings.vibration]);
+  }, [profile?.uid, emailVerified, showToast]);
 
   // Subscribe to active chat messages & mark read + play chime on new incoming message
   const activeChatId = route.name === 'chat' ? route.chatId : '';
+  activeChatIdRef.current = activeChatId;
   useEffect(() => {
     if (!activeChatId || !profile || !emailVerified) {
       setActiveMessages([]);
@@ -286,7 +394,7 @@ export const App: React.FC = () => {
       }
       if (prevMsgCountRef.current > 0 && msgs.length > prevMsgCountRef.current) {
         const newest = msgs[msgs.length - 1];
-        if (newest && newest.senderId !== profile.uid) {
+        if (newest && newest.senderId !== profile.uid && !document.hidden) {
           playMessageChime(settings.messageSounds);
           triggerHaptic(settings.vibration, 20);
         }
@@ -472,10 +580,29 @@ export const App: React.FC = () => {
     });
   };
 
-  const handleOpenChat = async (chatId: string) => {
-    if (profile) void markChatRead(chatId, profile.uid, settings.readReceipts);
-    setRoute({ name: 'chat', chatId });
-  };
+  const handleOpenChat = useCallback(
+    async (chatId: string) => {
+      if (profile) void markChatRead(chatId, profile.uid, settingsRef.current.readReceipts);
+      setFriendProfileChatId(null);
+      setMsgBanner(null);
+      setRoute({ name: 'chat', chatId });
+    },
+    [profile]
+  );
+
+  // Open target chat when user taps a native Android notification
+  useEffect(() => {
+    window.__textifyOpenChat = (chatId: string) => {
+      if (chatId) void handleOpenChat(chatId);
+    };
+    if (profile && emailVerified) {
+      const pending = consumePendingNotificationChatId();
+      if (pending) void handleOpenChat(pending);
+    }
+    return () => {
+      delete window.__textifyOpenChat;
+    };
+  }, [profile, emailVerified, handleOpenChat]);
 
   const handleAddFriend = async (friend: ParticipantProfile) => {
     if (!profile) throw new Error('Please sign in first.');
@@ -524,11 +651,27 @@ export const App: React.FC = () => {
     [activeCallRecord, calls]
   );
 
+  const friendProfileChat = useMemo(
+    () => (friendProfileChatId ? chats.find((c) => c.id === friendProfileChatId) : undefined),
+    [friendProfileChatId, chats]
+  );
+
+  const existingFriendUids = useMemo(
+    () => chats.map((c) => c.peerUid).filter((id): id is string => Boolean(id)),
+    [chats]
+  );
+
   const showMiniBar = Boolean(activeCall && activeCall.minimized && route.name !== 'splash');
 
   return (
     <div className="app-stage">
       <div className="app-shell">
+        <MessageBanner
+          banner={msgBanner}
+          onOpen={(chatId) => void handleOpenChat(chatId)}
+          onDismiss={() => setMsgBanner(null)}
+        />
+
         {showMiniBar && activeCall && (
           <MiniCallBar
             call={activeCall}
@@ -596,6 +739,7 @@ export const App: React.FC = () => {
             welcomeDismissed={welcomeDismissed}
             onDismissWelcome={() => setWelcomeDismissed(true)}
             onOpenChat={(id) => void handleOpenChat(id)}
+            onOpenFriendProfile={(id) => setFriendProfileChatId(id)}
             onOpenCallDetails={(callId) => setRoute({ name: 'call-details', callId })}
             onStartCall={(c) => void handleStartCall(c)}
             onOpenSettings={() => setRoute({ name: 'settings' })}
@@ -693,6 +837,7 @@ export const App: React.FC = () => {
                 showToast('No calls logged yet with this friend');
               }
             }}
+            onViewProfile={() => setFriendProfileChatId(activeChat.id)}
             onToast={showToast}
             hasMiniCallBar={showMiniBar}
           />
@@ -824,9 +969,52 @@ export const App: React.FC = () => {
         {qrOpen && profile && (
           <QrModal
             profile={profile}
+            existingFriendUids={existingFriendUids}
             onFindUser={findUserByQuery}
             onAddFriend={handleAddFriend}
+            onOpenExistingChat={(peerUid) => {
+              const found = chats.find((c) => c.peerUid === peerUid);
+              if (found) void handleOpenChat(found.id);
+            }}
             onClose={() => setQrOpen(false)}
+            onToast={showToast}
+          />
+        )}
+
+        {friendProfileChat && profile && (
+          <FriendProfileModal
+            chat={friendProfileChat}
+            isBlocked={blockedIds.includes(friendProfileChat.peerUid || friendProfileChat.id)}
+            onClose={() => setFriendProfileChatId(null)}
+            onMessage={() => {
+              void handleOpenChat(friendProfileChat.id);
+            }}
+            onCall={(type) => {
+              setFriendProfileChatId(null);
+              void handleStartCall({
+                contactId: friendProfileChat.peerUid || friendProfileChat.id,
+                contactName: friendProfileChat.name,
+                contactHandle: friendProfileChat.handle,
+                avatar: friendProfileChat.avatar,
+                type,
+              });
+            }}
+            onToggleBlock={() =>
+              handleToggleBlock(friendProfileChat.peerUid || friendProfileChat.id)
+            }
+            onClearChat={async () => {
+              await clearRemoteChat(friendProfileChat.id);
+              showToast('Chat cleared');
+            }}
+            onRemoveFriend={async () => {
+              const targetChatId = friendProfileChat.id;
+              await removeFriendAndChat(profile.uid, targetChatId, friendProfileChat.peerUid);
+              setFriendProfileChatId(null);
+              if (route.name === 'chat' && route.chatId === targetChatId) {
+                setRoute({ name: 'home' });
+              }
+              showToast(`Removed ${friendProfileChat.name}`);
+            }}
             onToast={showToast}
           />
         )}
