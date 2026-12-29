@@ -118,6 +118,140 @@ export function triggerHaptic(enabled: boolean, pattern: number | number[] = 25)
   }
 }
 
+const PIN_KEY_FREQS: Record<string, number> = {
+  '1': 523.25,
+  '2': 587.33,
+  '3': 659.25,
+  '4': 698.46,
+  '5': 783.99,
+  '6': 880.0,
+  '7': 932.33,
+  '8': 1046.5,
+  '9': 1108.73,
+  '0': 493.88,
+};
+
+function resumeAudioIfNeeded(): AudioContext | null {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return null;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/** Crisp tactile click-tone when dialing a PIN digit (sub-millisecond latency). */
+export function playPinKeySound(enabled: boolean, digit: string): void {
+  if (!enabled) return;
+  try {
+    const ctx = resumeAudioIfNeeded();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const baseFreq = PIN_KEY_FREQS[digit] || 659.25;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.06, now + 0.032);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.07);
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+/** Soft low tap when pressing backspace on the PIN keypad. */
+export function playPinBackspaceSound(enabled: boolean): void {
+  if (!enabled) return;
+  try {
+    const ctx = resumeAudioIfNeeded();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(280, now);
+    osc.frequency.exponentialRampToValueAtTime(175, now + 0.045);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.085, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.06);
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+/** Warm ascending two-note chime when PIN is accepted or saved. */
+export function playPinSuccessSound(enabled: boolean): void {
+  if (!enabled) return;
+  try {
+    const ctx = resumeAudioIfNeeded();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes: Array<[number, number, number]> = [
+      [783.99, 0.0, 0.11],
+      [1046.5, 0.065, 0.18],
+    ];
+    for (const [freq, offset, dur] of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + offset);
+      gain.gain.setValueAtTime(0.001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.12, now + offset + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + dur + 0.01);
+    }
+  } catch {
+    // Ignore audio errors
+  }
+}
+
+/** Soft low double tone when PIN is wrong or confirmation doesn't match. */
+export function playPinErrorSound(enabled: boolean): void {
+  if (!enabled) return;
+  try {
+    const ctx = resumeAudioIfNeeded();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const tones: Array<[number, number]> = [
+      [220, 0.0],
+      [165, 0.09],
+    ];
+    for (const [freq, offset] of tones) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + offset);
+      gain.gain.setValueAtTime(0.001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.12, now + offset + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.085);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.095);
+    }
+  } catch {
+    // Ignore audio errors
+  }
+}
+
 export function detectEmailTypo(email: string): string | null {
   const lower = email.trim().toLowerCase();
   const typoMap: Array<[string, string]> = [
