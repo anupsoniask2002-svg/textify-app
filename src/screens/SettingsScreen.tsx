@@ -15,7 +15,6 @@ import {
   Pencil,
   QrCode,
   ShieldCheck,
-  Sparkles,
   Trash2,
   UserRound,
   X,
@@ -50,8 +49,8 @@ interface SettingsScreenProps {
   onOpenQr: () => void;
   onClearAllChats: () => void;
   onResetApp: () => void;
+  onDeleteAccount: () => Promise<void>;
   onSendPasswordReset: () => void;
-  onReplaySplash: () => void;
   onToast: (msg: string) => void;
   hasMiniCallBar?: boolean;
 }
@@ -99,13 +98,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenQr,
   onClearAllChats,
   onResetApp,
+  onDeleteAccount,
   onSendPasswordReset,
-  onReplaySplash,
   onToast,
   hasMiniCallBar = false,
 }) => {
   const [sheet, setSheet] = useState<SettingSheetId>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [confirmDeleteAcc, setConfirmDeleteAcc] = useState(false);
+  const [deletingAcc, setDeletingAcc] = useState(false);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
 
   const items: {
     id: Exclude<SettingSheetId, null>;
@@ -229,6 +231,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               className="w-full rounded-2xl bg-[var(--bg-card)] py-3 text-[14px] font-semibold text-[var(--ink-primary)] pressable"
             >
               Send password reset email
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteErr(null);
+                setSheet(null);
+                setConfirmDeleteAcc(true);
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--bg-danger-soft)] py-3 text-[14px] font-bold text-[var(--danger)] pressable"
+            >
+              <Trash2 size={16} />
+              <span>Delete account</span>
             </button>
             <p className="text-[12.5px] text-[var(--ink-muted)] text-center">
               Synced with Firebase Auth &amp; Cloud Firestore (textify-9ba00).
@@ -480,17 +494,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-peach)] px-3.5 py-1 text-[12px] font-bold text-[var(--ink-brand)]">
               Firebase Connected · textify-9ba00
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSheet(null);
-                onReplaySplash();
-              }}
-              className="mt-2 flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-[14px] font-bold text-white shadow-[var(--shadow-fab)] pressable"
-            >
-              <Sparkles size={15} />
-              <span>Replay Splash Screen</span>
-            </button>
           </div>
         );
       default:
@@ -618,6 +621,62 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </button>
             </div>
             <div className="textify-scroll">{renderSheetBody()}</div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Account Confirmation */}
+      {confirmDeleteAcc && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!deletingAcc) setConfirmDeleteAcc(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[330px] rounded-3xl bg-[var(--bg-surface)] p-6 text-center shadow-2xl ring-1 ring-[var(--border-subtle)]"
+          >
+            <h2 className="text-[19px] font-extrabold text-[var(--danger)]">
+              Delete account permanently?
+            </h2>
+            <p className="mt-2 text-[13.5px] text-[var(--ink-secondary)]">
+              This removes your profile, frees your {profile.username} handle, and deletes your login so friends cannot send requests to it anymore.
+            </p>
+            {deleteErr && (
+              <p className="mt-3 rounded-xl bg-[var(--bg-danger-soft)] px-3 py-2 text-[12px] font-semibold text-[var(--danger)]">
+                {deleteErr}
+              </p>
+            )}
+            <div className="mt-5 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={deletingAcc}
+                onClick={() => setConfirmDeleteAcc(false)}
+                className="rounded-xl bg-[var(--bg-card)] py-2.5 text-[14px] font-bold text-[var(--ink-primary)] disabled:opacity-50 pressable"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingAcc}
+                onClick={async () => {
+                  setDeletingAcc(true);
+                  setDeleteErr(null);
+                  try {
+                    await onDeleteAccount();
+                    setConfirmDeleteAcc(false);
+                  } catch (err) {
+                    setDeleteErr(err instanceof Error ? err.message : 'Could not delete account.');
+                  } finally {
+                    setDeletingAcc(false);
+                  }
+                }}
+                className="rounded-xl bg-[var(--danger)] py-2.5 text-[14px] font-bold text-white disabled:opacity-60 pressable"
+              >
+                {deletingAcc ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
