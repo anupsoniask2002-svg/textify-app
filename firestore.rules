@@ -1,7 +1,8 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // User profiles — authenticated users can search/read profiles to add friends via QR
+    // Public user profiles (for QR / @username lookup).
+    // NEVER store FCM tokens or private secrets on this doc.
     match /users/{userId} {
       allow read: if request.auth != null;
       allow write: if request.auth != null && request.auth.uid == userId;
@@ -9,9 +10,15 @@ service cloud.firestore {
       match /friends/{friendId} {
         allow read, write: if request.auth != null && request.auth.uid == userId;
       }
+
+      // Private per-device FCM registration tokens — owner-only!
+      // The Cloudflare Worker reads these server-side via Service Account OAuth2.
+      match /devices/{deviceId} {
+        allow read, write, delete: if request.auth != null && request.auth.uid == userId;
+      }
     }
 
-    // Public username -> uid index for unique @username lookup (prevents stealing another user's handle)
+    // Public username -> uid index for unique @username lookup (prevents handle hijacking)
     match /usernames/{slug} {
       allow read: if request.auth != null;
       allow create: if request.auth != null && request.resource.data.uid == request.auth.uid;
@@ -21,7 +28,7 @@ service cloud.firestore {
       allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
     }
 
-    // Direct & group chats — allow checking non-existent chatId so openOrCreateDirectChat succeeds
+    // Direct & group chats — participants only
     match /chats/{chatId} {
       allow read: if request.auth != null
         && (resource == null || request.auth.uid in resource.data.participants);
@@ -34,7 +41,7 @@ service cloud.firestore {
       }
     }
 
-    // WebRTC call signaling & history — only caller and callee
+    // WebRTC call signaling & history — caller and callee only
     match /calls/{callId} {
       allow read: if request.auth != null
         && (resource == null || request.auth.uid in resource.data.participants);
@@ -47,7 +54,7 @@ service cloud.firestore {
       }
     }
 
-    // 1-read notification ping inbox for closed-app native Android background delivery
+    // Deprecated legacy ping inbox (retained only for older v1.0.x clients during upgrade)
     match /pings/{userId} {
       allow read, delete: if request.auth != null && request.auth.uid == userId;
       allow create, update: if request.auth != null
