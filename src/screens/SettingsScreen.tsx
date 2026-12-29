@@ -26,8 +26,11 @@ import { APP_VERSION } from '../data/seed';
 import { formatBytes, getLocalStorageUsageBytes } from '../services/storage';
 import {
   SUPPORT_EMAIL,
+  isBatteryUnrestricted,
+  isNativeAndroid,
   isSystemNotificationsEnabled,
   openSupportEmail,
+  requestBatteryUnrestricted,
   requestSystemNotificationPermission,
   showSystemNotification,
 } from '../services/notifications';
@@ -118,9 +121,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
+  const [batteryOk, setBatteryOk] = useState<boolean>(true);
 
   const refreshNotifStatus = useCallback(() => {
     void isSystemNotificationsEnabled().then(setSysNotifEnabled);
+    void isBatteryUnrestricted().then(setBatteryOk);
   }, []);
 
   useEffect(() => {
@@ -128,13 +133,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     const onVis = () => {
       if (!document.hidden) refreshNotifStatus();
     };
-    window.__textifyResume = refreshNotifStatus;
+    window.addEventListener('textify-resume', refreshNotifStatus);
     document.addEventListener('visibilitychange', onVis);
     return () => {
+      window.removeEventListener('textify-resume', refreshNotifStatus);
       document.removeEventListener('visibilitychange', onVis);
-      if (window.__textifyResume === refreshNotifStatus) {
-        delete window.__textifyResume;
-      }
     };
   }, [refreshNotifStatus]);
 
@@ -394,7 +397,38 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 value={settings.callAlerts}
                 onChange={(v) => onUpdateSettings({ callAlerts: v })}
               />
+              {isNativeAndroid() && (
+                <ToggleRow
+                  title="Background connection"
+                  desc="Keeps Textify listening when minimized so calls and messages arrive live"
+                  value={settings.backgroundService ?? true}
+                  onChange={(v) => onUpdateSettings({ backgroundService: v })}
+                />
+              )}
             </div>
+
+            {isNativeAndroid() && !batteryOk && (
+              <div className="rounded-2xl bg-[var(--bg-peach)] p-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[13.5px] font-bold text-[var(--ink-brand)]">
+                    Battery restriction active
+                  </div>
+                  <div className="text-[12px] text-[var(--ink-secondary)]">
+                    Allow unrestricted battery so Android stops pausing Textify calls &amp; messages
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void requestBatteryUnrestricted();
+                    onToast('Select Allow to keep calls & messages reliable');
+                  }}
+                  className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-bold text-white pressable"
+                >
+                  Allow
+                </button>
+              </div>
+            )}
 
             <div className="rounded-2xl bg-[var(--bg-card)] p-3.5 flex items-center justify-between gap-3">
               <div>
