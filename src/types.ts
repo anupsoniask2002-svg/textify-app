@@ -36,6 +36,7 @@ export interface ChatMessage {
   createdAt: number;
   status?: MessageStatus;
   attachment?: MessageAttachment;
+  deletedFor?: string[];
 }
 
 export interface ParticipantProfile {
@@ -72,6 +73,8 @@ export interface ChatThread {
   lastMessageSenderId?: string;
   lastMessageStatus?: MessageStatus;
   lastMessageAt?: number;
+  lastMessageId?: string;
+  lastMessagePending?: boolean;
   peerTypingAt?: number;
   peerDeleted?: boolean;
   messages: ChatMessage[];

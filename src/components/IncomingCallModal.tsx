@@ -16,12 +16,14 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
   onDecline,
 }) => {
   return (
-    <div className="absolute inset-0 z-50 flex flex-col items-center justify-between bg-[var(--bg-app)] overflow-hidden py-12 px-6 select-none">
+    <div className="sheet-backdrop absolute inset-0 z-50 flex flex-col items-center justify-between bg-[var(--bg-app)] overflow-hidden py-12 px-6 select-none">
       <CallWaves />
+
       <div className="relative z-10 flex items-center gap-2">
         <TextifyLogo size={28} />
         <span className="text-[20px] font-extrabold text-[var(--ink-brand)]">Textify</span>
       </div>
+
       <div className="relative z-10 flex flex-col items-center text-center">
         <div className="relative flex items-center justify-center">
           <span
@@ -40,6 +42,7 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
           Incoming {incoming.type === 'video' ? 'Video' : 'Voice'} Call…
         </p>
       </div>
+
       <div className="relative z-10 flex items-center justify-center gap-16 pb-6">
         <div className="flex flex-col items-center gap-2">
           <button
@@ -52,11 +55,12 @@ export const IncomingCallModal: React.FC<IncomingCallModalProps> = ({
           </button>
           <span className="text-[13.5px] font-bold text-[var(--ink-primary)]">Decline</span>
         </div>
+
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"
             onClick={onAccept}
-            className="flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[var(--online)] text-white shadow-lg pressable"
+            className="ring-pulse flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[var(--online)] text-white shadow-lg pressable"
             aria-label="Accept call"
           >
             {incoming.type === 'video' ? (

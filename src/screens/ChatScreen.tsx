@@ -42,6 +42,7 @@ interface ChatScreenProps {
   onSendSticker: (chatId: string, stickerId: string, label: string) => void | Promise<void>;
   onSendFile: (chatId: string, file: File, duration?: string) => void | Promise<void>;
   onDeleteMessage: (chatId: string, messageId: string) => void | Promise<void>;
+  onDeleteMessageForMe: (chatId: string, messageId: string) => void | Promise<void>;
   onClearChat: (chatId: string) => void | Promise<void>;
   onStartCall: (type: CallType) => void;
   onViewCallInfo: () => void;
@@ -63,6 +64,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSendSticker,
   onSendFile,
   onDeleteMessage,
+  onDeleteMessageForMe,
   onClearChat,
   onStartCall,
   onViewCallInfo,
@@ -347,7 +349,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   };
 
   return (
-    <div className="relative flex w-full max-w-full min-w-0 flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
+    <div className="chat-enter relative flex w-full max-w-full min-w-0 flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
       {wallpaperEnabled && <ChatWallpaperWaves />}
 
       {/* Chat Header */}
@@ -462,7 +464,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               />
               <div
                 role="menu"
-                className="absolute right-0 top-11 z-40 w-44 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
+                className="menu-pop absolute right-0 top-11 z-40 w-44 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
               >
                 <button
                   type="button"
@@ -579,7 +581,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     </span>
                   </div>
                 )}
-                <div className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
+                <div className={`flex ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'}`}>
                   <div
                     {...makeHoldHandlers(msg)}
                     className={`flex flex-col items-end rounded-2xl p-1 select-none ${
@@ -610,7 +612,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   </span>
                 </div>
               )}
-              <div className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
+              <div className={`flex ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'}`}>
                 <div
                   {...makeHoldHandlers(msg)}
                   className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-all select-none ${
@@ -754,7 +756,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
       {/* Attach Action Tray */}
       {attachOpen && (
-        <div className="relative z-20 mx-3 mb-2 grid grid-cols-4 gap-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_12px_32px_rgba(80,27,0,0.12)] ring-1 ring-[var(--border-subtle)]">
+        <div className="tray-rise relative z-20 mx-3 mb-2 grid grid-cols-4 gap-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_12px_32px_rgba(80,27,0,0.12)] ring-1 ring-[var(--border-subtle)]">
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -913,26 +915,29 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         {draft.trim() ? (
           <button
+            key="send"
             type="submit"
-            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send message"
           >
             <SendHorizontal size={19} strokeWidth={2.2} />
           </button>
         ) : recording ? (
           <button
+            key="rec-send"
             type="button"
             onClick={stopAndSendVoice}
-            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send voice note"
           >
             <SendHorizontal size={19} strokeWidth={2.2} />
           </button>
         ) : (
           <button
+            key="mic"
             type="button"
             onClick={() => void startVoiceRecording()}
-            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Record voice message"
           >
             <Mic size={20} strokeWidth={2.2} />
@@ -941,15 +946,17 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       </form>
       )}
 
-      {/* WhatsApp-style Hold Message Action Sheet */}
-      {selectedMsg && (
+      {/* WhatsApp-style Hold Message Action Sheet (Delete for me vs. Delete for everyone) */}
+      {selectedMsg && (() => {
+        const selectedIsMe = selectedMsg.senderId === myUid || selectedMsg.senderId === 'me';
+        return (
         <div
-          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
           onClick={() => setSelectedMsg(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+            className="sheet-up w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
           >
             <div className="rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[13.5px] text-[var(--ink-secondary)] line-clamp-2 whitespace-pre-wrap">
               {selectedMsg.text
@@ -979,14 +986,38 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                void onDeleteMessage(chat.id, selectedMsg.id);
+                void onDeleteMessageForMe(chat.id, selectedMsg.id);
                 setSelectedMsg(null);
               }}
-              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-[14.5px] font-bold text-[var(--danger)] pressable"
+              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-peach)] px-4 py-3 text-left text-[14.5px] font-bold text-[var(--ink-brand)] pressable"
             >
               <Trash2 size={18} />
-              <span>Delete message</span>
+              <div className="min-w-0">
+                <div>Delete for me</div>
+                <div className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  Only removes this message on your device
+                </div>
+              </div>
             </button>
+
+            {selectedIsMe && (
+              <button
+                type="button"
+                onClick={() => {
+                  void onDeleteMessage(chat.id, selectedMsg.id);
+                  setSelectedMsg(null);
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-left text-[14.5px] font-bold text-[var(--danger)] pressable"
+              >
+                <Trash2 size={18} />
+                <div className="min-w-0">
+                  <div>Delete for everyone</div>
+                  <div className="text-[11.5px] font-medium opacity-80">
+                    Removes this message for both sides
+                  </div>
+                </div>
+              </button>
+            )}
 
             <button
               type="button"
@@ -997,7 +1028,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

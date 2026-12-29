@@ -1,4 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
+import gsap from 'gsap';
+import { useGSAP } from '@gsap/react';
+
+gsap.registerPlugin(useGSAP);
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -86,6 +90,24 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const holdTimerRef = useRef<number | null>(null);
   const holdStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressNextClickRef = useRef(false);
+  const listScopeRef = useRef<HTMLElement>(null);
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add('(prefers-reduced-motion: no-preference)', () => {
+        gsap.from('.home-row-anim', {
+          y: 12,
+          opacity: 0,
+          duration: 0.28,
+          stagger: { amount: 0.14, from: 'start' },
+          ease: 'power2.out',
+          clearProps: 'transform,opacity',
+        });
+      });
+    },
+    { scope: listScopeRef, dependencies: [activeTab] }
+  );
 
   const clearHold = () => {
     if (holdTimerRef.current !== null) {
@@ -167,7 +189,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               />
               <div
                 role="menu"
-                className="absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
+                className="menu-pop absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
               >
                 <button
                   type="button"
@@ -248,42 +270,51 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </div>
 
-      {/* Segmented Pill Tabs: Chats | Calls */}
-      <nav
-        aria-label="Primary sections"
-        className="relative z-10 px-4 pt-1 pb-2.5 grid grid-cols-2 gap-2 shrink-0"
-      >
-        <button
-          type="button"
-          onClick={() => onTabChange('chats')}
-          aria-pressed={activeTab === 'chats'}
-          className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${
-            activeTab === 'chats'
-              ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
-              : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'
-          }`}
-        >
-          <MessageSquareText size={18} strokeWidth={2} aria-hidden="true" />
-          <span>Chats</span>
-        </button>
+      {/* Segmented Pill Tabs: Chats | Calls with smooth sliding thumb */}
+      <nav aria-label="Primary sections" className="relative z-10 px-4 pt-1 pb-2.5 shrink-0">
+        <div className="relative grid grid-cols-2 gap-2">
+          <span
+            aria-hidden="true"
+            className="tab-thumb pointer-events-none absolute top-0 bottom-0 left-0 w-[calc(50%-4px)] rounded-full bg-[var(--bg-peach)]"
+            style={{
+              transform:
+                activeTab === 'chats'
+                  ? 'translate3d(0, 0, 0)'
+                  : 'translate3d(calc(100% + 8px), 0, 0)',
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => onTabChange('chats')}
+            aria-pressed={activeTab === 'chats'}
+            className={`relative z-10 flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold transition-colors pressable ${
+              activeTab === 'chats'
+                ? 'text-[var(--ink-brand)]'
+                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]/60'
+            }`}
+          >
+            <MessageSquareText size={18} strokeWidth={2} aria-hidden="true" />
+            <span>Chats</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => onTabChange('calls')}
-          aria-pressed={activeTab === 'calls'}
-          className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${
-            activeTab === 'calls'
-              ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
-              : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'
-          }`}
-        >
-          <Phone size={18} strokeWidth={2} aria-hidden="true" />
-          <span>Calls</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => onTabChange('calls')}
+            aria-pressed={activeTab === 'calls'}
+            className={`relative z-10 flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold transition-colors pressable ${
+              activeTab === 'calls'
+                ? 'text-[var(--ink-brand)]'
+                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]/60'
+            }`}
+          >
+            <Phone size={18} strokeWidth={2} aria-hidden="true" />
+            <span>Calls</span>
+          </button>
+        </div>
       </nav>
 
       {/* Scrollable Body */}
-      <main className="textify-scroll relative z-10 flex-1 px-4 pb-24">
+      <main ref={listScopeRef} className="textify-scroll relative z-10 flex-1 px-4 pb-24">
         {activeTab === 'chats' ? (
           <>
             {!welcomeDismissed && !query && (
@@ -352,7 +383,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   const time = chat.lastMessageTime || lastMsg?.time || '';
 
                   return (
-                    <li key={chat.id} className="home-list-item">
+                    <li key={chat.id} className="home-row-anim">
                       <button
                         type="button"
                         onPointerDown={(e) => {
@@ -477,7 +508,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
                             {chat.unreadCount > 0 && (
                               <span
-                                className="inline-flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[12px] font-bold text-white tabular-nums"
+                                className="badge-pop inline-flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[12px] font-bold text-white tabular-nums"
                                 aria-label={`${chat.unreadCount} unread messages`}
                               >
                                 {chat.unreadCount}
@@ -513,7 +544,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   return (
                     <li
                       key={call.id}
-                      className="home-list-item flex items-center gap-2 py-2.5"
+                      className="home-row-anim flex items-center gap-2 py-2.5"
                     >
                       <button
                         type="button"
@@ -607,21 +638,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         aria-label={activeTab === 'chats' ? 'New chat or group' : 'Start a new call'}
       >
         {activeTab === 'chats' ? (
-          <SquarePen size={23} strokeWidth={2.2} />
+          <SquarePen key="fab-chat" size={23} strokeWidth={2.2} className="badge-pop" />
         ) : (
-          <Phone size={22} strokeWidth={2.2} />
+          <Phone key="fab-call" size={22} strokeWidth={2.2} className="badge-pop" />
         )}
       </button>
 
       {/* New Chat / New Group FAB Sheet */}
       {fabOpen && (
         <div
-          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
           onClick={() => setFabOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+            className="sheet-up w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
           >
             <div className="flex items-center justify-between pb-1">
               <h2 className="text-[18px] font-extrabold text-[var(--ink-brand)]">
@@ -681,7 +712,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* Hold-on-Chat Action Sheet (Clear / Delete chat / View profile) */}
       {holdChat && (
         <div
-          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
           onClick={() => {
             if (!holdBusy) {
               setHoldChat(null);
@@ -691,7 +722,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+            className="sheet-up w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
           >
             <div className="flex items-center gap-3 pb-2 border-b border-[var(--border-subtle)]">
               <Avatar src={holdChat.avatar} name={holdChat.name} size={46} isGroup={holdChat.isGroup} />

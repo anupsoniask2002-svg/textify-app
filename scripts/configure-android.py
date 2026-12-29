@@ -718,11 +718,13 @@ public class TextifyKeepAliveService extends Service {
                     prefs.edit().putLong("lastMsgAt", msgAt).apply();
                 } else if (msgAt > savedMsgAt) {
                     String chatId = readStringField(fields, "lastMsgChatId");
+                    String msgId = readStringField(fields, "lastMsgId");
                     String senderId = readStringField(fields, "lastMsgSenderId");
                     String senderName = readStringField(fields, "lastMsgSenderName");
                     String preview = readStringField(fields, "lastMsgPreview");
                     prefs.edit().putLong("lastMsgAt", msgAt).apply();
                     if (!myUid.equals(senderId) && !blocked.contains(senderId)) {
+                        String dedupKey = !msgId.isEmpty() ? msgId : (chatId + "|" + msgAt);
                         TextifyNativePlugin.showNativeNotification(
                             this,
                             senderName.isEmpty() ? "Textify" : senderName,
@@ -730,7 +732,8 @@ public class TextifyKeepAliveService extends Service {
                             chatId,
                             false,
                             sound,
-                            vibrate
+                            vibrate,
+                            dedupKey
                         );
                         if (!chatId.isEmpty()) {
                             markChatDeliveredRest(projectId, idToken, chatId, myUid);
@@ -746,6 +749,7 @@ public class TextifyKeepAliveService extends Service {
                 if (savedCallAt == 0L) {
                     prefs.edit().putLong("lastCallAt", callAt).apply();
                 } else if (callAt > savedCallAt) {
+                    String callId = readStringField(fields, "lastCallId");
                     String callerId = readStringField(fields, "lastCallCallerId");
                     String callerName = readStringField(fields, "lastCallCallerName");
                     String callType = readStringField(fields, "lastCallType");
@@ -753,6 +757,7 @@ public class TextifyKeepAliveService extends Service {
                     boolean fresh = System.currentTimeMillis() - callAt < 120_000L;
                     if (fresh && callAlerts && !myUid.equals(callerId) && !blocked.contains(callerId)) {
                         String typeLabel = "video".equals(callType) ? "video" : "voice";
+                        String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(callAt));
                         TextifyNativePlugin.showNativeNotification(
                             this,
                             "Incoming " + typeLabel + " call",
@@ -760,7 +765,8 @@ public class TextifyKeepAliveService extends Service {
                             "",
                             true,
                             sound,
-                            vibrate
+                            vibrate,
+                            dedupKey
                         );
                     }
                 }
@@ -810,7 +816,9 @@ public class TextifyKeepAliveService extends Service {
                     if (!seeding && atMs > newestSeen && !text.isEmpty() && !myUid.equals(senderId) && !blocked.contains(senderId)) {
                         boolean isGroup = f.optJSONObject("isGroup") != null && f.optJSONObject("isGroup").optBoolean("booleanValue", false);
                         String title = isGroup ? readStringField(f, "groupName") : readParticipantName(f, senderId);
-                        TextifyNativePlugin.showNativeNotification(this, title.isEmpty() ? "Textify" : title, text, chatId, false, sound, vibrate);
+                        String msgId = readStringField(f, "lastMessageId");
+                        String dedupKey = !msgId.isEmpty() ? msgId : (chatId + "|" + atMs);
+                        TextifyNativePlugin.showNativeNotification(this, title.isEmpty() ? "Textify" : title, text, chatId, false, sound, vibrate, dedupKey);
                         if ("sent".equals(status) && !chatId.isEmpty()) {
                             markChatDeliveredRest(projectId, idToken, chatId, myUid);
                         }
@@ -853,6 +861,9 @@ public class TextifyKeepAliveService extends Service {
                         && (now - callAt) < 120_000L && !blocked.contains(callerId)) {
                         String callerName = readStringField(f, "callerName");
                         String callType = readStringField(f, "type");
+                        String fullName = doc.optString("name", "");
+                        String callId = fullName.contains("/") ? fullName.substring(fullName.lastIndexOf('/') + 1) : "";
+                        String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(callAt));
                         TextifyNativePlugin.showNativeNotification(
                             this,
                             "Incoming " + ("video".equals(callType) ? "video" : "voice") + " call",
@@ -860,7 +871,8 @@ public class TextifyKeepAliveService extends Service {
                             "",
                             true,
                             sound,
-                            vibrate
+                            vibrate,
+                            dedupKey
                         );
                     }
                 }
@@ -1078,6 +1090,7 @@ import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
@@ -1099,11 +1112,14 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import org.json.JSONArray;
 
 @CapacitorPlugin(name = "TextifyNative")
 public class TextifyNativePlugin extends Plugin {
     static final int NOTIF_REQUEST_CODE = 2002;
     static final String EXTRA_CHAT_ID = "openChatId";
+    private static final Object DEDUP_LOCK = new Object();
+    private static final int MAX_DEDUP_KEYS = 60;
     private static volatile TextifyNativePlugin instance;
     private int notifCounter = 100;
 
@@ -1196,6 +1212,46 @@ public class TextifyNativePlugin extends Plugin {
         return enabled;
     }
 
+    private static boolean shouldPostNotification(Context ctx, String dedupKey, String fallbackFingerprint) {
+        synchronized (DEDUP_LOCK) {
+            SharedPreferences prefs = ctx.getSharedPreferences(TextifyKeepAliveService.PREFS, Context.MODE_PRIVATE);
+            String key = dedupKey == null ? "" : dedupKey.trim();
+            if (!key.isEmpty()) {
+                try {
+                    JSONArray arr = new JSONArray(prefs.getString("notified_keys", "[]"));
+                    for (int i = 0; i < arr.length(); i++) {
+                        if (key.equals(arr.optString(i, ""))) {
+                            return false;
+                        }
+                    }
+                    JSONArray next = new JSONArray();
+                    int start = Math.max(0, arr.length() - (MAX_DEDUP_KEYS - 1));
+                    for (int i = start; i < arr.length(); i++) {
+                        next.put(arr.optString(i, ""));
+                    }
+                    next.put(key);
+                    prefs.edit().putString("notified_keys", next.toString()).apply();
+                    return true;
+                } catch (Exception ignored) {
+                    // Fall through to time-window fingerprint if prefs JSON is corrupted
+                }
+            }
+            if (fallbackFingerprint != null && !fallbackFingerprint.isEmpty()) {
+                long now = System.currentTimeMillis();
+                String lastFp = prefs.getString("last_fp", "");
+                long lastFpMs = prefs.getLong("last_fp_ms", 0L);
+                if (fallbackFingerprint.equals(lastFp) && (now - lastFpMs) < 12_000L) {
+                    return false;
+                }
+                prefs.edit()
+                    .putString("last_fp", fallbackFingerprint)
+                    .putLong("last_fp_ms", now)
+                    .apply();
+            }
+            return true;
+        }
+    }
+
     static boolean showNativeNotification(
         Context ctx,
         String title,
@@ -1203,19 +1259,40 @@ public class TextifyNativePlugin extends Plugin {
         String chatId,
         boolean isCall,
         boolean sound,
-        boolean vibrate
+        boolean vibrate,
+        String dedupKey
     ) {
-        if (!hasNotifPermissionStatic(ctx)) return false;
+        return "shown".equals(showNativeNotificationStatus(ctx, title, body, chatId, isCall, sound, vibrate, dedupKey));
+    }
+
+    static String showNativeNotificationStatus(
+        Context ctx,
+        String title,
+        String body,
+        String chatId,
+        boolean isCall,
+        boolean sound,
+        boolean vibrate,
+        String dedupKey
+    ) {
+        if (!hasNotifPermissionStatic(ctx)) return "permission_denied";
+        String safeChat = chatId != null ? chatId : "";
+        String safeTitle = title != null && !title.isEmpty() ? title : "Textify";
+        String safeBody = body != null ? body : "New message";
+        String fp = safeChat + "|" + safeTitle + "|" + safeBody;
+        if (!shouldPostNotification(ctx, dedupKey, fp)) {
+            return "duplicate";
+        }
         try {
             ensureChannels(ctx);
 
             Intent launch = new Intent(ctx, MainActivity.class);
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            if (chatId != null && !chatId.isEmpty()) {
-                launch.putExtra(EXTRA_CHAT_ID, chatId);
+            if (!safeChat.isEmpty()) {
+                launch.putExtra(EXTRA_CHAT_ID, safeChat);
             }
-            int id = isCall ? 999 : ((chatId != null && !chatId.isEmpty())
-                ? Math.abs(chatId.hashCode())
+            int id = isCall ? 999 : (!safeChat.isEmpty()
+                ? Math.abs(safeChat.hashCode())
                 : (int) (System.currentTimeMillis() & 0x7FFFFFF));
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -1231,8 +1308,8 @@ public class TextifyNativePlugin extends Plugin {
             NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
                 .setSmallIcon(R.drawable.ic_stat_textify)
                 .setColor(0xFFEF8826)
-                .setContentTitle(title != null && !title.isEmpty() ? title : "Textify")
-                .setContentText(body != null ? body : "New message")
+                .setContentTitle(safeTitle)
+                .setContentText(safeBody)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body != null ? body : ""))
                 .setPriority(isCall ? NotificationCompat.PRIORITY_MAX : NotificationCompat.PRIORITY_HIGH)
                 .setCategory(isCall
@@ -1256,9 +1333,9 @@ public class TextifyNativePlugin extends Plugin {
             if (!sound) builder.setSilent(true);
 
             NotificationManagerCompat.from(ctx).notify(id, builder.build());
-            return true;
+            return "shown";
         } catch (Exception ignored) {
-            return false;
+            return "notify_failed";
         }
     }
 
@@ -1327,22 +1404,18 @@ public class TextifyNativePlugin extends Plugin {
         String title = call.getString("title", "Textify");
         String body = call.getString("body", "New message");
         String chatId = call.getString("chatId", "");
+        String dedupKey = call.getString("dedupKey", "");
         boolean isCall = Boolean.TRUE.equals(call.getBoolean("isCall", false));
         boolean sound = !Boolean.FALSE.equals(call.getBoolean("sound", true));
         boolean vibrate = !Boolean.FALSE.equals(call.getBoolean("vibrate", true));
 
         getActivity().runOnUiThread(() -> {
-            if (!hasNotifPermission()) {
-                JSObject ret = new JSObject();
-                ret.put("shown", false);
-                ret.put("reason", "permission_denied");
-                call.resolve(ret);
-                return;
-            }
-            boolean ok = showNativeNotification(getContext(), title, body, chatId, isCall, sound, vibrate);
+            String status = showNativeNotificationStatus(
+                getContext(), title, body, chatId, isCall, sound, vibrate, dedupKey
+            );
             JSObject ret = new JSObject();
-            ret.put("shown", ok);
-            if (!ok) ret.put("reason", "notify_failed");
+            ret.put("shown", "shown".equals(status));
+            if (!"shown".equals(status)) ret.put("reason", status);
             call.resolve(ret);
         });
     }
@@ -1493,6 +1566,9 @@ public class TextifyNativePlugin extends Plugin {
                 long now = System.currentTimeMillis();
                 ed.putLong("lastMsgAt", now);
                 ed.putLong("lastCallAt", now);
+                if (!nextUid.equals(prevUid)) {
+                    ed.remove("notified_keys").remove("last_fp").remove("last_fp_ms");
+                }
             }
             ed.apply();
 
@@ -1732,4 +1808,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured Android v1.0.8: native background sync service, BootReceiver, full-screen call alerts, ScreenShareService, TextifyNativePlugin, MainActivity, Manifest.")
+print("Configured Android v1.0.9: shared native notification dedup cache, background sync service, BootReceiver, full-screen call alerts, ScreenShareService, TextifyNativePlugin, MainActivity, Manifest.")

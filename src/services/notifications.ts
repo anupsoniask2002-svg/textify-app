@@ -16,6 +16,7 @@ interface TextifyNativePluginInterface {
     title: string;
     body: string;
     chatId?: string;
+    dedupKey?: string;
     isCall?: boolean;
     sound?: boolean;
     vibrate?: boolean;
@@ -100,6 +101,7 @@ export async function showSystemNotification(params: {
   title: string;
   body: string;
   chatId?: string;
+  dedupKey?: string;
   isCall?: boolean;
   sound?: boolean;
   vibrate?: boolean;
@@ -110,6 +112,7 @@ export async function showSystemNotification(params: {
         title: params.title,
         body: params.body,
         chatId: params.chatId || '',
+        dedupKey: params.dedupKey || '',
         isCall: Boolean(params.isCall),
         sound: params.sound ?? true,
         vibrate: params.vibrate ?? true,

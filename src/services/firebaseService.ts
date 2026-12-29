@@ -785,6 +785,8 @@ export function subscribeChats(
             lastMessageSenderId: (data.lastMessageSenderId as string) || '',
             lastMessageStatus,
             lastMessageAt: lastMs,
+            lastMessageId: (data.lastMessageId as string) || '',
+            lastMessagePending: d.metadata.hasPendingWrites,
             peerTypingAt,
             messages: [],
           };
@@ -816,7 +818,8 @@ export function subscribeChats(
 
 export function subscribeMessages(
   chatId: string,
-  onUpdate: (messages: ChatMessage[]) => void
+  onUpdate: (messages: ChatMessage[]) => void,
+  myUid?: string
 ): Unsubscribe {
   const q = query(
     collection(db, 'chats', chatId, 'messages'),
@@ -824,23 +827,29 @@ export function subscribeMessages(
     limit(150)
   );
   return onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
-    const msgs: ChatMessage[] = snap.docs.map((d) => {
-      const data = d.data();
-      const ms = toMillis(data.createdAt);
-      const serverStatus = (data.status as MessageStatus) || 'sent';
-      const status: MessageStatus = d.metadata.hasPendingWrites ? 'sending' : serverStatus;
-      return {
-        id: d.id,
-        senderId: (data.senderId as string) || '',
-        senderName: data.senderName as string | undefined,
-        text: data.text as string | undefined,
-        stickerId: data.stickerId as string | undefined,
-        attachment: data.attachment as MessageAttachment | undefined,
-        createdAt: ms,
-        time: formatClockFromMs(ms),
-        status,
-      };
-    });
+    const msgs: ChatMessage[] = snap.docs
+      .filter((d) => {
+        const deletedFor = d.data().deletedFor;
+        return !(myUid && Array.isArray(deletedFor) && deletedFor.includes(myUid));
+      })
+      .map((d) => {
+        const data = d.data();
+        const ms = toMillis(data.createdAt);
+        const serverStatus = (data.status as MessageStatus) || 'sent';
+        const status: MessageStatus = d.metadata.hasPendingWrites ? 'sending' : serverStatus;
+        return {
+          id: d.id,
+          senderId: (data.senderId as string) || '',
+          senderName: data.senderName as string | undefined,
+          text: data.text as string | undefined,
+          stickerId: data.stickerId as string | undefined,
+          attachment: data.attachment as MessageAttachment | undefined,
+          createdAt: ms,
+          time: formatClockFromMs(ms),
+          status,
+          deletedFor: Array.isArray(data.deletedFor) ? (data.deletedFor as string[]) : undefined,
+        };
+      });
     onUpdate(msgs);
   });
 }
@@ -861,13 +870,15 @@ async function bumpChatMeta(
   senderUid: string,
   peerUid: string | undefined,
   preview: string,
-  groupParticipants?: string[]
+  groupParticipants?: string[],
+  messageId?: string
 ) {
   const updates: Record<string, unknown> = {
     lastMessageText: preview,
     lastMessageSenderId: senderUid,
     lastMessageStatus: 'sent',
     lastMessageAt: serverTimestamp(),
+    ...(messageId ? { lastMessageId: messageId } : {}),
     [`typing.${senderUid}`]: 0,
   };
   if (groupParticipants && groupParticipants.length > 0) {
@@ -902,14 +913,14 @@ export async function sendTextMessage(
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'message');
   }
-  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
     senderName: sender.name,
     text,
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, text, groupParticipants);
+  await bumpChatMeta(chatId, sender.uid, peerUid, text, groupParticipants, msgRef.id);
   const targets = groupParticipants?.length
     ? groupParticipants.filter((uid) => uid !== sender.uid)
     : peerUid
@@ -918,6 +929,7 @@ export async function sendTextMessage(
   void pingUsers(targets, {
     senderId: sender.uid,
     lastMsgAt: Date.now(),
+    lastMsgId: msgRef.id,
     lastMsgChatId: chatId,
     lastMsgSenderId: sender.uid,
     lastMsgSenderName: sender.name,
@@ -936,14 +948,14 @@ export async function sendStickerMessage(
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'sticker');
   }
-  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
     senderName: sender.name,
     stickerId,
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`, groupParticipants);
+  await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`, groupParticipants, msgRef.id);
   const targets = groupParticipants?.length
     ? groupParticipants.filter((uid) => uid !== sender.uid)
     : peerUid
@@ -952,6 +964,7 @@ export async function sendStickerMessage(
   void pingUsers(targets, {
     senderId: sender.uid,
     lastMsgAt: Date.now(),
+    lastMsgId: msgRef.id,
     lastMsgChatId: chatId,
     lastMsgSenderId: sender.uid,
     lastMsgSenderName: sender.name,
@@ -1024,7 +1037,7 @@ export async function sendFileMessage(
     ...(duration ? { duration } : {}),
   };
 
-  await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
     senderName: sender.name,
     attachment,
@@ -1032,7 +1045,7 @@ export async function sendFileMessage(
     createdAt: serverTimestamp(),
   });
   const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
-  await bumpChatMeta(chatId, sender.uid, peerUid, preview, groupParticipants);
+  await bumpChatMeta(chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
   const targets = groupParticipants?.length
     ? groupParticipants.filter((uid) => uid !== sender.uid)
     : peerUid
@@ -1041,6 +1054,7 @@ export async function sendFileMessage(
   void pingUsers(targets, {
     senderId: sender.uid,
     lastMsgAt: Date.now(),
+    lastMsgId: msgRef.id,
     lastMsgChatId: chatId,
     lastMsgSenderId: sender.uid,
     lastMsgSenderName: sender.name,
@@ -1116,8 +1130,29 @@ export async function markChatRead(
   }
 }
 
-export async function deleteRemoteMessage(chatId: string, msgId: string): Promise<void> {
-  await deleteDoc(doc(db, 'chats', chatId, 'messages', msgId));
+export async function deleteMessageForMe(
+  chatId: string,
+  msgId: string,
+  myUid: string
+): Promise<void> {
+  await updateDoc(doc(db, 'chats', chatId, 'messages', msgId), {
+    deletedFor: arrayUnion(myUid),
+  });
+}
+
+export async function deleteRemoteMessage(
+  chatId: string,
+  msgId: string,
+  myUid?: string
+): Promise<void> {
+  const ref = doc(db, 'chats', chatId, 'messages', msgId);
+  if (myUid) {
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data()?.senderId !== myUid) {
+      throw new Error('You can only delete your own messages for everyone.');
+    }
+  }
+  await deleteDoc(ref);
   // Keep Home screen preview in sync if the newest message was deleted
   try {
     const latestSnap = await getDocs(
@@ -1127,6 +1162,7 @@ export async function deleteRemoteMessage(chatId: string, msgId: string): Promis
       await updateDoc(doc(db, 'chats', chatId), {
         lastMessageText: '',
         lastMessageSenderId: '',
+        lastMessageId: '',
         lastMessageStatus: 'sent',
       });
     } else {
@@ -1143,6 +1179,7 @@ export async function deleteRemoteMessage(chatId: string, msgId: string): Promis
       await updateDoc(doc(db, 'chats', chatId), {
         lastMessageText: preview,
         lastMessageSenderId: String(m.senderId || ''),
+        lastMessageId: latestSnap.docs[0].id,
         lastMessageStatus: (m.status as MessageStatus) || 'sent',
         lastMessageAt: m.createdAt || serverTimestamp(),
       });

@@ -160,13 +160,13 @@ export const ProfileEditModal: React.FC<ProfileEditModalProps> = ({
 
   return (
     <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
+      className="sheet-backdrop absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <form
         onSubmit={(e) => void handleSave(e)}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[356px] max-h-[90dvh] textify-scroll rounded-[28px] bg-[var(--bg-app)] p-5 shadow-2xl ring-1 ring-[var(--border-subtle)] space-y-3.5"
+        className="modal-pop w-full max-w-[356px] max-h-[90dvh] textify-scroll rounded-[28px] bg-[var(--bg-app)] p-5 shadow-2xl ring-1 ring-[var(--border-subtle)] space-y-3.5"
       >
         <div className="flex items-center justify-between">
           <h2 className="text-[19px] font-extrabold text-[var(--ink-brand)]">
