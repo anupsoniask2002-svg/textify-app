@@ -39,6 +39,7 @@ import type {
   ChatThread,
   IncomingCallDoc,
   MessageAttachment,
+  MessageStatus,
   ParticipantProfile,
   UserProfile,
 } from '../types';
@@ -204,6 +205,55 @@ export async function logoutUser(uid?: string): Promise<void> {
   await signOut(auth);
 }
 
+/**
+ * Deletes the current user's Firestore profile, username reservation, and Firebase Auth login.
+ * Checks that sign-in is recent before removing Firestore records so existing peers see "Account deleted".
+ */
+export async function deleteCurrentAccount(profile: UserProfile): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== profile.uid) {
+    throw new Error('Please sign in again before deleting your account.');
+  }
+
+  // Require a recent login (< 4 min) so Firebase Auth deleteUser won't reject after Firestore cleanup
+  const token = await user.getIdTokenResult(true);
+  const authTimeSec = Number(token.claims.auth_time ?? 0);
+  if (authTimeSec > 0 && Date.now() - authTimeSec * 1000 > 4 * 60_000) {
+    throw new Error('For security, please log out and log back in once, then tap Delete account.');
+  }
+
+  const slug = normalizeHandle(profile.username);
+  const batch = writeBatch(db);
+  batch.set(
+    doc(db, 'users', profile.uid),
+    {
+      deleted: true,
+      online: false,
+      name: 'Deleted Account',
+      username: '',
+      usernameKey: '',
+      email: '',
+      avatar: '',
+      lastSeen: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  if (slug) {
+    batch.delete(doc(db, 'usernames', slug));
+  }
+  await batch.commit();
+
+  try {
+    await deleteUser(user);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (raw.includes('auth/requires-recent-login')) {
+      throw new Error('For security, please log out and log back in once, then tap Delete account.');
+    }
+    throw err;
+  }
+}
+
 export async function ensureUserProfile(user: User): Promise<UserProfile> {
   const snap = await getDoc(doc(db, 'users', user.uid));
   if (snap.exists()) {
@@ -342,10 +392,19 @@ export async function setUserPresence(uid: string, online: boolean): Promise<voi
 
 export function subscribeUserPresence(
   uid: string,
-  onUpdate: (info: { online: boolean; lastSeen: string; name?: string; avatar?: string }) => void
+  onUpdate: (info: {
+    online: boolean;
+    lastSeen: string;
+    name?: string;
+    avatar?: string;
+    deleted?: boolean;
+  }) => void
 ): Unsubscribe {
   return onSnapshot(doc(db, 'users', uid), (snap) => {
-    if (!snap.exists()) return;
+    if (!snap.exists() || snap.data()?.deleted === true) {
+      onUpdate({ online: false, lastSeen: 'Account deleted', deleted: true });
+      return;
+    }
     const d = snap.data();
     const online = Boolean(d.online);
     const lastMs = d.lastSeen ? toMillis(d.lastSeen) : Date.now();
@@ -357,6 +416,7 @@ export function subscribeUserPresence(
       lastSeen,
       name: d.name as string | undefined,
       avatar: d.avatar as string | undefined,
+      deleted: false,
     });
   });
 }
@@ -373,7 +433,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
   const qrMatch = trimmed.match(/^textify:\/\/add\/([A-Za-z0-9_-]+)/i);
   if (qrMatch) {
     const snap = await getDoc(doc(db, 'users', qrMatch[1]));
-    if (snap.exists()) {
+    if (snap.exists() && snap.data()?.deleted !== true) {
       const d = snap.data();
       return {
         uid: snap.id,
@@ -389,10 +449,10 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
 
   // 2) Email lookup (case-insensitive via lowercase stored field)
   if (trimmed.includes('@') && trimmed.includes('.')) {
-    const q = query(collection(db, 'users'), where('email', '==', trimmed.toLowerCase()), limit(1));
+    const q = query(collection(db, 'users'), where('email', '==', trimmed.toLowerCase()), limit(3));
     const res = await getDocs(q);
-    if (!res.empty) {
-      const snap = res.docs[0];
+    const snap = res.docs.find((docSnap) => docSnap.data()?.deleted !== true);
+    if (snap) {
       const d = snap.data();
       return {
         uid: snap.id,
@@ -412,7 +472,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
     if (unameSnap.exists()) {
       const targetUid = unameSnap.data().uid as string;
       const snap = await getDoc(doc(db, 'users', targetUid));
-      if (snap.exists()) {
+      if (snap.exists() && snap.data()?.deleted !== true) {
         const d = snap.data();
         return {
           uid: snap.id,
@@ -428,7 +488,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
 
   // 4) Direct UID fallback
   const byId = await getDoc(doc(db, 'users', trimmed));
-  if (byId.exists()) {
+  if (byId.exists() && byId.data()?.deleted !== true) {
     const d = byId.data();
     return {
       uid: byId.id,
@@ -447,6 +507,12 @@ export async function openOrCreateDirectChat(
   me: UserProfile,
   friend: ParticipantProfile
 ): Promise<string> {
+  // Verify the target user still exists and has not been deleted
+  const targetSnap = await getDoc(doc(db, 'users', friend.uid));
+  if (!targetSnap.exists() || targetSnap.data()?.deleted === true) {
+    throw new Error('This account no longer exists or has been deleted.');
+  }
+
   const chatId = directChatId(me.uid, friend.uid);
   const chatRef = doc(db, 'chats', chatId);
   const existing = await getDoc(chatRef);
@@ -520,6 +586,7 @@ export function subscribeChats(
   const q = query(collection(db, 'chats'), where('participants', 'array-contains', myUid));
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snap) => {
       const threads: ChatThread[] = snap.docs.map((d) => {
         const data = d.data();
@@ -529,6 +596,10 @@ export function subscribeChats(
         const peer = profiles[peerUid];
         const unreadMap = (data.unread as Record<string, number>) ?? {};
         const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
+        const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
+        const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
+          ? 'sending'
+          : serverStatus;
 
         return {
           id: d.id,
@@ -545,6 +616,7 @@ export function subscribeChats(
           lastMessageText: (data.lastMessageText as string) || '',
           lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
           lastMessageSenderId: (data.lastMessageSenderId as string) || '',
+          lastMessageStatus,
           lastMessageAt: lastMs,
           messages: [],
         };
@@ -566,10 +638,12 @@ export function subscribeMessages(
     orderBy('createdAt', 'asc'),
     limit(150)
   );
-  return onSnapshot(q, (snap) => {
+  return onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
     const msgs: ChatMessage[] = snap.docs.map((d) => {
       const data = d.data();
       const ms = toMillis(data.createdAt);
+      const serverStatus = (data.status as MessageStatus) || 'sent';
+      const status: MessageStatus = d.metadata.hasPendingWrites ? 'sending' : serverStatus;
       return {
         id: d.id,
         senderId: (data.senderId as string) || '',
@@ -579,7 +653,7 @@ export function subscribeMessages(
         attachment: data.attachment as MessageAttachment | undefined,
         createdAt: ms,
         time: formatClockFromMs(ms),
-        status: (data.status as 'sent' | 'delivered' | 'read') || 'delivered',
+        status,
       };
     });
     onUpdate(msgs);
@@ -595,6 +669,7 @@ async function bumpChatMeta(
   const updates: Record<string, unknown> = {
     lastMessageText: preview,
     lastMessageSenderId: senderUid,
+    lastMessageStatus: 'sent',
     lastMessageAt: serverTimestamp(),
   };
   if (peerUid && peerUid !== senderUid) {
@@ -609,11 +684,17 @@ export async function sendTextMessage(
   peerUid: string | undefined,
   text: string
 ): Promise<void> {
+  if (peerUid) {
+    const peerSnap = await getDoc(doc(db, 'users', peerUid));
+    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
+      throw new Error('Cannot send message — this account has been deleted.');
+    }
+  }
   await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
     senderName: sender.name,
     text,
-    status: 'delivered',
+    status: 'sent',
     createdAt: serverTimestamp(),
   });
   await bumpChatMeta(chatId, sender.uid, peerUid, text);
@@ -626,11 +707,17 @@ export async function sendStickerMessage(
   stickerId: string,
   stickerLabel: string
 ): Promise<void> {
+  if (peerUid) {
+    const peerSnap = await getDoc(doc(db, 'users', peerUid));
+    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
+      throw new Error('Cannot send sticker — this account has been deleted.');
+    }
+  }
   await addDoc(collection(db, 'chats', chatId, 'messages'), {
     senderId: sender.uid,
     senderName: sender.name,
     stickerId,
-    status: 'delivered',
+    status: 'sent',
     createdAt: serverTimestamp(),
   });
   await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`);
@@ -652,6 +739,12 @@ export async function sendFileMessage(
   file: File,
   duration?: string
 ): Promise<{ usedStorage: boolean }> {
+  if (peerUid) {
+    const peerSnap = await getDoc(doc(db, 'users', peerUid));
+    if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
+      throw new Error('Cannot send file — this account has been deleted.');
+    }
+  }
   const sizeStr =
     file.size >= 1024 * 1024
       ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
@@ -701,12 +794,38 @@ export async function sendFileMessage(
     senderId: sender.uid,
     senderName: sender.name,
     attachment,
-    status: 'delivered',
+    status: 'sent',
     createdAt: serverTimestamp(),
   });
   const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
   await bumpChatMeta(chatId, sender.uid, peerUid, preview);
   return { usedStorage };
+}
+
+export async function markChatDelivered(chatId: string, myUid: string): Promise<void> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'chats', chatId, 'messages'),
+        where('status', '==', 'sent'),
+        limit(40)
+      )
+    );
+    const toDeliver = snap.docs.filter((d) => d.data().senderId !== myUid);
+    if (toDeliver.length > 0) {
+      const batch = writeBatch(db);
+      toDeliver.forEach((d) => batch.update(d.ref, { status: 'delivered' }));
+      await batch.commit();
+    }
+    const chatRef = doc(db, 'chats', chatId);
+    const chatSnap = await getDoc(chatRef);
+    const cd = chatSnap.data();
+    if (cd && cd.lastMessageSenderId !== myUid && cd.lastMessageStatus === 'sent') {
+      await updateDoc(chatRef, { lastMessageStatus: 'delivered' });
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function markChatRead(
@@ -717,20 +836,33 @@ export async function markChatRead(
   await updateDoc(doc(db, 'chats', chatId), {
     [`unread.${myUid}`]: 0,
   }).catch(() => {});
-  if (!sendReadReceipts) return;
+  const nextStatus: MessageStatus = sendReadReceipts ? 'read' : 'delivered';
   try {
     const snap = await getDocs(
       query(
         collection(db, 'chats', chatId, 'messages'),
-        where('status', '==', 'delivered'),
-        limit(40)
+        where('status', 'in', ['sent', 'delivered']),
+        limit(50)
       )
     );
-    const toRead = snap.docs.filter((d) => d.data().senderId !== myUid);
-    if (toRead.length > 0) {
+    const toUpdate = snap.docs.filter(
+      (d) => d.data().senderId !== myUid && d.data().status !== nextStatus
+    );
+    if (toUpdate.length > 0) {
       const batch = writeBatch(db);
-      toRead.forEach((d) => batch.update(d.ref, { status: 'read' }));
+      toUpdate.forEach((d) => batch.update(d.ref, { status: nextStatus }));
       await batch.commit();
+    }
+    const chatRef = doc(db, 'chats', chatId);
+    const chatSnap = await getDoc(chatRef);
+    const cd = chatSnap.data();
+    if (
+      cd &&
+      cd.lastMessageSenderId !== myUid &&
+      cd.lastMessageStatus !== 'read' &&
+      (nextStatus === 'read' || cd.lastMessageStatus === 'sent')
+    ) {
+      await updateDoc(chatRef, { lastMessageStatus: nextStatus });
     }
   } catch {
     // Non-fatal
