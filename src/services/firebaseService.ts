@@ -10,6 +10,7 @@ import {
 } from 'firebase/auth';
 import {
   addDoc,
+  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
@@ -570,6 +571,110 @@ export async function openOrCreateDirectChat(
   return chatId;
 }
 
+export async function createGroupChat(
+  me: UserProfile,
+  input: {
+    name: string;
+    description?: string;
+    avatar?: string;
+    members: ParticipantProfile[];
+  }
+): Promise<string> {
+  const cleanName = input.name.trim();
+  if (!cleanName) throw new Error('Please enter a group name.');
+  const uniqueMembers = input.members.filter(
+    (m, i, arr) => m.uid !== me.uid && arr.findIndex((x) => x.uid === m.uid) === i
+  );
+  if (uniqueMembers.length === 0) {
+    throw new Error('Select at least 1 friend to create a group.');
+  }
+
+  const participants = [me.uid, ...uniqueMembers.map((m) => m.uid)];
+  const participantProfiles: Record<string, ParticipantProfile> = {
+    [me.uid]: {
+      uid: me.uid,
+      name: me.name,
+      handle: me.username,
+      avatar: me.avatar || '',
+    },
+  };
+  const unread: Record<string, number> = { [me.uid]: 0 };
+
+  uniqueMembers.forEach((m) => {
+    participantProfiles[m.uid] = {
+      uid: m.uid,
+      name: m.name,
+      handle: m.handle,
+      avatar: m.avatar || '',
+    };
+    unread[m.uid] = 0;
+  });
+
+  const groupRef = doc(collection(db, 'chats'));
+  const welcomeText = `${me.name} created group "${cleanName}"`;
+  await setDoc(groupRef, {
+    participants,
+    isGroup: true,
+    groupName: cleanName,
+    groupDescription: (input.description || '').trim().slice(0, 120),
+    groupAvatar: input.avatar || '',
+    createdBy: me.uid,
+    admins: [me.uid],
+    participantProfiles,
+    unread,
+    lastMessageText: welcomeText,
+    lastMessageSenderId: me.uid,
+    lastMessageStatus: 'sent',
+    lastMessageAt: serverTimestamp(),
+    createdAt: serverTimestamp(),
+  });
+
+  await addDoc(collection(db, 'chats', groupRef.id, 'messages'), {
+    senderId: me.uid,
+    senderName: me.name,
+    text: welcomeText,
+    status: 'sent',
+    createdAt: serverTimestamp(),
+  }).catch(() => {});
+
+  return groupRef.id;
+}
+
+export async function addGroupMembers(
+  chatId: string,
+  members: ParticipantProfile[]
+): Promise<void> {
+  if (members.length === 0) return;
+  const updates: Record<string, unknown> = {
+    participants: arrayUnion(...members.map((m) => m.uid)),
+  };
+  members.forEach((m) => {
+    updates[`participantProfiles.${m.uid}`] = {
+      uid: m.uid,
+      name: m.name,
+      handle: m.handle,
+      avatar: m.avatar || '',
+    };
+    updates[`unread.${m.uid}`] = 0;
+  });
+  await updateDoc(doc(db, 'chats', chatId), updates);
+}
+
+export async function leaveGroupChat(chatId: string, myUid: string): Promise<void> {
+  const ref = doc(db, 'chats', chatId);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const participants = ((snap.data().participants as string[]) ?? []).filter((p) => p !== myUid);
+  if (participants.length === 0) {
+    await removeFriendAndChat(myUid, chatId);
+    return;
+  }
+  await updateDoc(ref, {
+    participants: arrayRemove(myUid),
+    admins: arrayRemove(myUid),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // REAL-TIME CHATS & MESSAGES
 // ---------------------------------------------------------------------------
@@ -586,13 +691,28 @@ export function subscribeChats(
     (snap) => {
       const threads: ChatThread[] = snap.docs.map((d) => {
         const data = d.data();
+        const isGroup = Boolean(data.isGroup);
         const participants = (data.participants as string[]) ?? [];
         const profiles = (data.participantProfiles as Record<string, ParticipantProfile>) ?? {};
+        const memberProfiles = participants.map(
+          (uid) =>
+            profiles[uid] ?? {
+              uid,
+              name: uid === myUid ? 'You' : 'Member',
+              handle: `@${uid.slice(0, 6)}`,
+              avatar: '',
+            }
+        );
         const peerUid = participants.find((p) => p !== myUid) ?? myUid;
         const peer = profiles[peerUid];
         const unreadMap = (data.unread as Record<string, number>) ?? {};
         const typingMap = (data.typing as Record<string, number>) ?? {};
-        const peerTypingAt = data.isGroup ? 0 : Number(typingMap[peerUid] ?? 0);
+        const peerTypingAt = isGroup
+          ? Object.entries(typingMap).reduce(
+              (maxTs, [uid, ts]) => (uid !== myUid ? Math.max(maxTs, Number(ts ?? 0)) : maxTs),
+              0
+            )
+          : Number(typingMap[peerUid] ?? 0);
         const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
         const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
         const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
@@ -601,15 +721,19 @@ export function subscribeChats(
 
         return {
           id: d.id,
-          peerUid,
+          peerUid: isGroup ? undefined : peerUid,
           participants,
-          name: (data.isGroup ? (data.groupName as string) : peer?.name) || 'Friend',
-          handle: (data.isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
-          avatar: data.isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
-          isGroup: Boolean(data.isGroup),
+          name: (isGroup ? (data.groupName as string) : peer?.name) || (isGroup ? 'Group' : 'Friend'),
+          handle: (isGroup ? `${participants.length} members` : peer?.handle) || '@friend',
+          avatar: isGroup ? (data.groupAvatar as string) : peer?.avatar || '',
+          isGroup,
           memberCount: participants.length,
-          online: Boolean(peer?.online),
-          lastSeen: data.isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
+          groupDescription: isGroup ? (data.groupDescription as string) || '' : undefined,
+          admins: isGroup ? ((data.admins as string[]) ?? []) : undefined,
+          memberProfiles: isGroup ? memberProfiles : undefined,
+          createdBy: isGroup ? (data.createdBy as string | undefined) : undefined,
+          online: Boolean(!isGroup && peer?.online),
+          lastSeen: isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
           unreadCount: Number(unreadMap[myUid] ?? 0),
           lastMessageText: (data.lastMessageText as string) || '',
           lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
@@ -663,7 +787,8 @@ async function bumpChatMeta(
   chatId: string,
   senderUid: string,
   peerUid: string | undefined,
-  preview: string
+  preview: string,
+  groupParticipants?: string[]
 ) {
   const updates: Record<string, unknown> = {
     lastMessageText: preview,
@@ -672,7 +797,13 @@ async function bumpChatMeta(
     lastMessageAt: serverTimestamp(),
     [`typing.${senderUid}`]: 0,
   };
-  if (peerUid && peerUid !== senderUid) {
+  if (groupParticipants && groupParticipants.length > 0) {
+    groupParticipants.forEach((uid) => {
+      if (uid && uid !== senderUid) {
+        updates[`unread.${uid}`] = increment(1);
+      }
+    });
+  } else if (peerUid && peerUid !== senderUid) {
     updates[`unread.${peerUid}`] = increment(1);
   }
   await updateDoc(doc(db, 'chats', chatId), updates);
@@ -692,9 +823,10 @@ export async function sendTextMessage(
   chatId: string,
   sender: UserProfile,
   peerUid: string | undefined,
-  text: string
+  text: string,
+  groupParticipants?: string[]
 ): Promise<void> {
-  if (peerUid) {
+  if (!groupParticipants && peerUid) {
     const peerSnap = await getDoc(doc(db, 'users', peerUid));
     if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
       throw new Error('Cannot send message — this account has been deleted.');
@@ -707,7 +839,7 @@ export async function sendTextMessage(
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, text);
+  await bumpChatMeta(chatId, sender.uid, peerUid, text, groupParticipants);
 }
 
 export async function sendStickerMessage(
@@ -715,9 +847,10 @@ export async function sendStickerMessage(
   sender: UserProfile,
   peerUid: string | undefined,
   stickerId: string,
-  stickerLabel: string
+  stickerLabel: string,
+  groupParticipants?: string[]
 ): Promise<void> {
-  if (peerUid) {
+  if (!groupParticipants && peerUid) {
     const peerSnap = await getDoc(doc(db, 'users', peerUid));
     if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
       throw new Error('Cannot send sticker — this account has been deleted.');
@@ -730,7 +863,7 @@ export async function sendStickerMessage(
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`);
+  await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`, groupParticipants);
 }
 
 export function fileToDataUrl(file: File): Promise<string> {
@@ -747,9 +880,10 @@ export async function sendFileMessage(
   sender: UserProfile,
   peerUid: string | undefined,
   file: File,
-  duration?: string
+  duration?: string,
+  groupParticipants?: string[]
 ): Promise<{ usedStorage: boolean }> {
-  if (peerUid) {
+  if (!groupParticipants && peerUid) {
     const peerSnap = await getDoc(doc(db, 'users', peerUid));
     if (!peerSnap.exists() || peerSnap.data()?.deleted === true) {
       throw new Error('Cannot send file — this account has been deleted.');
@@ -808,7 +942,7 @@ export async function sendFileMessage(
     createdAt: serverTimestamp(),
   });
   const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
-  await bumpChatMeta(chatId, sender.uid, peerUid, preview);
+  await bumpChatMeta(chatId, sender.uid, peerUid, preview, groupParticipants);
   return { usedStorage };
 }
 
