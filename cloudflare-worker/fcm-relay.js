@@ -1,42 +1,129 @@
 /**
- * Optional Textify FCM HTTP v1 Push Relay for Cloudflare Workers (100% Free Tier).
+ * Textify FCM HTTP v1 Push Relay — Cloudflare Workers (100% Free Tier, no card)
  *
- * Why this exists:
- *  - Textify v1.0.8 already ships a built-in native Android background service
- *    (TextifyKeepAliveService + BootReceiver) that receives messages, marks
- *    delivered double-ticks, and rings incoming calls even when swiped from Recents.
- *  - To match WhatsApp with ZERO persistent notification bar icon and instant OS
- *    wakeup via Google Play Services, deploy this Worker on Cloudflare's free plan
- *    (100,000 req/day, no credit card) and enable FCM inside the Android app.
+ * Security design:
+ *  - Verifies caller's Firebase Auth ID Token cryptographically against Google's
+ *    public RS256 JWKs (securetoken@system.gserviceaccount.com).
+ *  - NEVER accepts client-supplied FCM tokens, sender names, or message bodies.
+ *  - Reads chats/{chatId}/messages/{msgId} or calls/{callId} server-side via
+ *    Firestore REST using Service Account OAuth2 to verify membership/ownership.
+ *  - Enforces each recipient's blockedIds list server-side.
+ *  - Reads recipient FCM tokens from owner-only users/{uid}/devices/{deviceId}.
+ *  - Sends high-priority DATA-ONLY FCM HTTP v1 messages so TextifyMessagingService
+ *    wakes in Doze/closed/Recents-removed state, posts alerts respecting user prefs,
+ *    deduplicates via notified_keys, and marks delivered double-ticks via WorkManager.
+ *  - Automatically deletes stale/UNREGISTERED tokens from Firestore.
  *
  * Required Cloudflare Worker secrets:
  *  - FIREBASE_PROJECT_ID     (e.g., textify-9ba00)
  *  - FIREBASE_CLIENT_EMAIL   (from Firebase Service Account JSON)
- *  - FIREBASE_PRIVATE_KEY    (from Firebase Service Account JSON)
- *  - RELAY_SHARED_SECRET     (optional guard; verify Firebase ID token before prod!)
+ *  - FIREBASE_PRIVATE_KEY    (from Firebase Service Account JSON; \n escaped ok)
  */
 
-let cachedToken = '';
-let cachedTokenExpMs = 0;
+const JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
 
-function base64Url(input) {
+let cachedOAuthToken = '';
+let cachedOAuthExpMs = 0;
+let cachedJwks = null;
+let cachedJwksExpMs = 0;
+
+function jsonRes(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+  });
+}
+
+function base64UrlEncode(input) {
   const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : new Uint8Array(input);
   let bin = '';
   for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
   return btoa(bin).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
+function base64UrlDecode(str) {
+  const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function getGoogleJwks() {
+  const now = Date.now();
+  if (cachedJwks && now < cachedJwksExpMs) return cachedJwks;
+  const res = await fetch(JWKS_URL);
+  if (!res.ok) throw new Error(`Failed to fetch Google JWKs (${res.status})`);
+  const data = await res.json();
+  cachedJwks = data.keys || [];
+  cachedJwksExpMs = now + 60 * 60 * 1000;
+  return cachedJwks;
+}
+
+async function verifyFirebaseIdToken(authHeader, projectId) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    throw new Error('Missing Bearer token');
+  }
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Malformed JWT');
+
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+  const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1])));
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unsupported JWT alg');
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIss = `https://securetoken.google.com/${projectId}`;
+  if (payload.aud !== projectId) throw new Error('Invalid token audience');
+  if (payload.iss !== expectedIss) throw new Error('Invalid token issuer');
+  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing token subject');
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) throw new Error('Token expired');
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) throw new Error('Invalid iat');
+
+  const keys = await getGoogleJwks();
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    cachedJwksExpMs = 0;
+    const fresh = await getGoogleJwks();
+    jwk = fresh.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) throw new Error('Signing key not found');
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  const sig = base64UrlDecode(parts[2]);
+  const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sig, signedData);
+  if (!valid) throw new Error('Invalid JWT signature');
+
+  return { uid: payload.sub, emailVerified: Boolean(payload.email_verified) };
+}
+
 async function getGoogleAccessToken(env) {
   const now = Date.now();
-  if (cachedToken && now < cachedTokenExpMs - 60_000) return cachedToken;
+  if (cachedOAuthToken && now < cachedOAuthExpMs - 60_000) return cachedOAuthToken;
 
-  const rawKey = env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n');
+  const rawKey = String(env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
   const pemHeader = '-----BEGIN PRIVATE KEY-----';
   const pemFooter = '-----END PRIVATE KEY-----';
-  const pemBody = rawKey
-    .substring(rawKey.indexOf(pemHeader) + pemHeader.length, rawKey.indexOf(pemFooter))
-    .replace(/\s+/g, '');
-
+  const start = rawKey.indexOf(pemHeader);
+  const end = rawKey.indexOf(pemFooter);
+  if (start === -1 || end === -1) {
+    throw new Error('FIREBASE_PRIVATE_KEY is missing or malformed');
+  }
+  const pemBody = rawKey.slice(start + pemHeader.length, end).replace(/\s+/g, '');
   const der = Uint8Array.from(atob(pemBody), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey(
     'pkcs8',
@@ -47,15 +134,16 @@ async function getGoogleAccessToken(env) {
   );
 
   const iat = Math.floor(now / 1000);
-  const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
-  const payload = base64Url(
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payload = base64UrlEncode(
     JSON.stringify({
       iss: env.FIREBASE_CLIENT_EMAIL,
       sub: env.FIREBASE_CLIENT_EMAIL,
       aud: 'https://oauth2.googleapis.com/token',
       iat,
       exp: iat + 3600,
-      scope: 'https://www.googleapis.com/auth/firebase.messaging',
+      scope:
+        'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
     })
   );
   const unsigned = `${header}.${payload}`;
@@ -64,7 +152,7 @@ async function getGoogleAccessToken(env) {
     key,
     new TextEncoder().encode(unsigned)
   );
-  const jwt = `${unsigned}.${base64Url(sig)}`;
+  const jwt = `${unsigned}.${base64UrlEncode(sig)}`;
 
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -76,71 +164,313 @@ async function getGoogleAccessToken(env) {
   });
   const data = await res.json();
   if (!res.ok || !data.access_token) {
-    throw new Error(`OAuth token exchange failed: ${JSON.stringify(data)}`);
+    throw new Error(`OAuth token exchange failed (${res.status})`);
   }
-  cachedToken = data.access_token;
-  cachedTokenExpMs = now + (Number(data.expires_in) || 3600) * 1000;
-  return cachedToken;
+  cachedOAuthToken = data.access_token;
+  cachedOAuthExpMs = now + (Number(data.expires_in) || 3600) * 1000;
+  return cachedOAuthToken;
+}
+
+function fsBase(projectId) {
+  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
+}
+
+async function fsGetDoc(projectId, accessToken, docPath) {
+  const res = await fetch(`${fsBase(projectId)}/${docPath}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Firestore GET ${docPath} failed (${res.status})`);
+  return res.json();
+}
+
+async function fsListDocs(projectId, accessToken, colPath) {
+  const res = await fetch(`${fsBase(projectId)}/${colPath}?pageSize=50`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) return [];
+  const data = await res.json();
+  return Array.isArray(data.documents) ? data.documents : [];
+}
+
+async function fsDeleteDoc(projectId, accessToken, fullName) {
+  const url = `https://firestore.googleapis.com/v1/${fullName}`;
+  await fetch(url, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }).catch(() => {});
+}
+
+function strField(fields, key) {
+  return fields?.[key]?.stringValue || '';
+}
+
+function boolField(fields, key, fallback = false) {
+  if (typeof fields?.[key]?.booleanValue === 'boolean') return fields[key].booleanValue;
+  return fallback;
+}
+
+function numField(fields, key) {
+  const v = fields?.[key];
+  if (!v) return 0;
+  if (v.integerValue !== undefined) return Number(v.integerValue) || 0;
+  if (v.doubleValue !== undefined) return Number(v.doubleValue) || 0;
+  return 0;
+}
+
+function stringArrayField(fields, key) {
+  const vals = fields?.[key]?.arrayValue?.values;
+  if (!Array.isArray(vals)) return [];
+  return vals.map((x) => x.stringValue).filter((x) => typeof x === 'string' && x.length > 0);
+}
+
+function participantNameFromChat(chatFields, senderUid) {
+  const map = chatFields?.participantProfiles?.mapValue?.fields;
+  return map?.[senderUid]?.mapValue?.fields?.name?.stringValue || '';
+}
+
+function deriveMessagePreview(msgFields) {
+  const text = strField(msgFields, 'text');
+  if (text) return text.slice(0, 180);
+  if (strField(msgFields, 'stickerId')) return 'Sticker';
+  const att = msgFields?.attachment?.mapValue?.fields;
+  if (att) {
+    const kind = strField(att, 'kind');
+    if (kind === 'audio') {
+      const dur = strField(att, 'duration') || strField(att, 'fileSize');
+      return dur ? `Voice note (${dur})` : 'Voice note';
+    }
+    const fileName = strField(att, 'fileName');
+    return fileName ? `File: ${fileName}`.slice(0, 180) : 'Attachment';
+  }
+  return 'New message';
+}
+
+async function sendFcmDataPush(projectId, accessToken, fcmToken, dataMap, ttlSec) {
+  const res = await fetch(
+    `https://fcm.googleapis.com/v1/projects/${projectId}/messages:send`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          token: fcmToken,
+          android: {
+            priority: 'HIGH',
+            ttl: `${ttlSec}s`,
+          },
+          data: dataMap,
+        },
+      }),
+    }
+  );
+  const body = await res.json().catch(() => ({}));
+  const errCode =
+    body?.error?.details?.find((d) => d.errorCode)?.errorCode || body?.error?.status || '';
+  const stale =
+    res.status === 404 ||
+    errCode === 'UNREGISTERED' ||
+    errCode === 'INVALID_ARGUMENT' &&
+      JSON.stringify(body).toLowerCase().includes('registration token');
+  return { ok: res.ok, status: res.status, stale, errCode };
 }
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
     if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        },
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
+      return jsonRes({
+        ok: true,
+        service: 'textify-fcm-relay',
+        version: '1.1.0',
+        project: env.FIREBASE_PROJECT_ID || '',
+        configured: Boolean(
+          env.FIREBASE_PROJECT_ID && env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY
+        ),
       });
     }
-    if (request.method !== 'POST') {
-      return new Response('POST { fcmToken, title, body, chatId, isCall }', { status: 405 });
+    if (request.method !== 'POST' || (url.pathname !== '/send' && url.pathname !== '/')) {
+      return jsonRes({ error: 'Use POST /send with Firebase Bearer ID token' }, 405);
     }
+
+    const projectId = env.FIREBASE_PROJECT_ID;
+    if (!projectId || !env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+      return jsonRes({ error: 'Worker Firebase secrets not configured' }, 500);
+    }
+
+    let caller;
     try {
-      const { fcmToken, title, body, chatId = '', isCall = false, senderId = '' } =
-        await request.json();
-      if (!fcmToken) {
-        return new Response(JSON.stringify({ error: 'Missing fcmToken' }), { status: 400 });
-      }
-      const accessToken = await getGoogleAccessToken(env);
-      const fcmRes = await fetch(
-        `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            message: {
-              token: fcmToken,
-              android: { priority: 'HIGH' },
-              data: {
-                title: String(title || 'Textify'),
-                body: String(body || 'New message'),
-                chatId: String(chatId),
-                isCall: isCall ? '1' : '0',
-                senderId: String(senderId),
-              },
-            },
-          }),
-        }
-      );
-      const result = await fcmRes.json();
-      return new Response(JSON.stringify({ ok: fcmRes.ok, result }), {
-        status: fcmRes.ok ? 200 : fcmRes.status,
-        headers: {
-          'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      caller = await verifyFirebaseIdToken(request.headers.get('Authorization'), projectId);
     } catch (err) {
-      return new Response(JSON.stringify({ error: err.message }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return jsonRes({ error: `Unauthorized: ${err.message}` }, 401);
+    }
+
+    let reqBody;
+    try {
+      reqBody = await request.json();
+    } catch {
+      return jsonRes({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const kind = reqBody?.kind === 'call' ? 'call' : 'message';
+    try {
+      const accessToken = await getGoogleAccessToken(env);
+      const recipients = [];
+      let dataPayload = null;
+      let ttlSec = 28 * 24 * 3600;
+
+      if (kind === 'message') {
+        const chatId = String(reqBody.chatId || '').trim();
+        const msgId = String(reqBody.msgId || '').trim();
+        if (!chatId || !msgId || chatId.includes('/') || msgId.includes('/')) {
+          return jsonRes({ error: 'Valid chatId and msgId required' }, 400);
+        }
+
+        const [chatDoc, msgDoc] = await Promise.all([
+          fsGetDoc(projectId, accessToken, `chats/${encodeURIComponent(chatId)}`),
+          fsGetDoc(
+            projectId,
+            accessToken,
+            `chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(msgId)}`
+          ),
+        ]);
+        if (!chatDoc || !msgDoc) {
+          // 404 tells sender's persistent retry queue the offline write hasn't synced yet
+          return jsonRes({ error: 'Chat or message not yet available in Firestore' }, 404);
+        }
+
+        const chatFields = chatDoc.fields || {};
+        const msgFields = msgDoc.fields || {};
+        const participants = stringArrayField(chatFields, 'participants');
+        if (!participants.includes(caller.uid)) {
+          return jsonRes({ error: 'Caller is not a participant in this chat' }, 403);
+        }
+        if (strField(msgFields, 'senderId') !== caller.uid) {
+          return jsonRes({ error: 'Message senderId mismatch' }, 403);
+        }
+
+        const isGroup = boolField(chatFields, 'isGroup', false);
+        const senderName =
+          strField(msgFields, 'senderName') ||
+          participantNameFromChat(chatFields, caller.uid) ||
+          'Textify';
+        const groupName = strField(chatFields, 'groupName') || 'Group';
+        const preview = deriveMessagePreview(msgFields);
+
+        participants.forEach((uid) => {
+          if (uid !== caller.uid) recipients.push(uid);
+        });
+
+        dataPayload = {
+          type: 'message',
+          chatId,
+          msgId,
+          callId: '',
+          senderId: caller.uid,
+          title: isGroup ? groupName : senderName,
+          body: isGroup ? `${senderName}: ${preview}` : preview,
+          isCall: '0',
+          ts: String(Date.now()),
+        };
+      } else {
+        const callId = String(reqBody.callId || '').trim();
+        if (!callId || callId.includes('/')) {
+          return jsonRes({ error: 'Valid callId required' }, 400);
+        }
+        const callDoc = await fsGetDoc(
+          projectId,
+          accessToken,
+          `calls/${encodeURIComponent(callId)}`
+        );
+        if (!callDoc) {
+          return jsonRes({ error: 'Call doc not yet available in Firestore' }, 404);
+        }
+        const f = callDoc.fields || {};
+        if (strField(f, 'callerId') !== caller.uid) {
+          return jsonRes({ error: 'Caller mismatch' }, 403);
+        }
+        const status = strField(f, 'status');
+        if (status !== 'ringing') {
+          return jsonRes({ ok: true, skipped: 'call_not_ringing', sent: 0 });
+        }
+        const createdAtMs = numField(f, 'callerCreatedAt');
+        if (createdAtMs > 0 && Date.now() - createdAtMs > 120_000) {
+          return jsonRes({ ok: true, skipped: 'call_expired', sent: 0 });
+        }
+        const calleeId = strField(f, 'calleeId');
+        const callerName = strField(f, 'callerName') || 'Friend';
+        const callType = strField(f, 'type') === 'video' ? 'video' : 'voice';
+        if (calleeId && calleeId !== caller.uid) recipients.push(calleeId);
+        ttlSec = 60;
+        dataPayload = {
+          type: 'call',
+          chatId: '',
+          msgId: '',
+          callId,
+          senderId: caller.uid,
+          title: `Incoming ${callType} call`,
+          body: `${callerName} is calling you…`,
+          isCall: '1',
+          ts: String(createdAtMs || Date.now()),
+        };
+      }
+
+      let sent = 0;
+      let pruned = 0;
+      let skippedBlocked = 0;
+      let totalTokens = 0;
+
+      for (const recipientUid of recipients) {
+        const userDoc = await fsGetDoc(
+          projectId,
+          accessToken,
+          `users/${encodeURIComponent(recipientUid)}`
+        );
+        if (!userDoc || boolField(userDoc.fields, 'deleted', false)) continue;
+        const blockedIds = stringArrayField(userDoc.fields, 'blockedIds');
+        if (blockedIds.includes(caller.uid)) {
+          skippedBlocked += 1;
+          continue;
+        }
+
+        const deviceDocs = await fsListDocs(
+          projectId,
+          accessToken,
+          `users/${encodeURIComponent(recipientUid)}/devices`
+        );
+        for (const dev of deviceDocs) {
+          const df = dev.fields || {};
+          const fcmToken = strField(df, 'token');
+          if (!fcmToken) continue;
+          if (kind === 'call' && !boolField(df, 'callAlerts', true)) continue;
+          totalTokens += 1;
+
+          const result = await sendFcmDataPush(
+            projectId,
+            accessToken,
+            fcmToken,
+            dataPayload,
+            ttlSec
+          );
+          if (result.ok) {
+            sent += 1;
+          } else if (result.stale && dev.name) {
+            await fsDeleteDoc(projectId, accessToken, dev.name);
+            pruned += 1;
+          }
+        }
+      }
+
+      return jsonRes({ ok: true, kind, sent, pruned, skippedBlocked, totalTokens });
+    } catch (err) {
+      return jsonRes({ error: err.message || 'Relay failed' }, 500);
     }
   },
 };
