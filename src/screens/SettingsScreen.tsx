@@ -791,11 +791,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           onClick={() => setSheet(null)}
         >
           <div
-            className="sheet-pop w-full max-h-[82%] rounded-t-3xl bg-[var(--bg-surface)] p-5 pb-7 shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
+            className="sheet-up w-full max-h-[82%] flex flex-col rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-[18px] font-extrabold text-[var(--ink-brand)] capitalize">
+            <div className="flex items-center justify-between mb-4 shrink-0">
+              <h2 className="text-[19px] font-extrabold text-[var(--ink-brand)] capitalize">
                 {items.find((i) => i.id === sheet)?.title}
               </h2>
               <button
