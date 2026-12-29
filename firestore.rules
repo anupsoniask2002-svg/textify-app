@@ -46,5 +46,12 @@ service cloud.firestore {
           && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.participants;
       }
     }
+
+    // 1-read notification ping inbox for closed-app native Android background delivery
+    match /pings/{userId} {
+      allow read, delete: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if request.auth != null
+        && request.resource.data.senderId == request.auth.uid;
+    }
   }
 }
