@@ -114,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.6 with APK & AAB
+      - name: Publish GitHub Release v1.0.7 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.6
-          name: Textify v1.0.6
-          body: "Textify v1.0.6 — Fixed squeezed cold-launch splash logo via aspect-locked layer-list drawable, crisp dark/light status bar icons via EdgeToEdge SystemBarStyle + dynamic native sync, always-visible pill search bar on Home, warm peach HomeWallpaperWaves background, and full Group Creation & Group Chat (create, send to all members, member list, add members, leave group)."
+          tag_name: v1.0.7
+          name: Textify v1.0.7
+          body: "Textify v1.0.7 — Real native Android screen sharing via MediaProjection + Foreground Service streamed peer-to-peer over WebRTC DataChannel (Voice & Video calls, zero DB load), plus major call & message delivery reliability fixes (experimentalAutoDetectLongPolling, auto-reconnect on resume, TextifyKeepAliveService remoteMessaging background service, Unrestricted battery prompt, 5-min clock-skew-safe incoming call window, non-blocking send cache, and auto-retrying Firestore listeners)."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

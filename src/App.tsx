@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, isFirebaseConfigured } from './services/firebase';
+import { auth, isFirebaseConfigured, reconnectFirestore } from './services/firebase';
 import {
   addGroupMembers,
   answerLiveWebRtcCall,
@@ -44,6 +44,7 @@ import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUt
 import {
   consumePendingNotificationChatId,
   requestSystemNotificationPermission,
+  setNativeKeepAlive,
   showSystemNotification,
   syncNativeStatusBar,
 } from './services/notifications';
@@ -105,7 +106,10 @@ export const App: React.FC = () => {
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [remoteScreenFrame, setRemoteScreenFrame] = useState<string | null>(null);
+  const [localScreenPreview, setLocalScreenPreview] = useState<string | null>(null);
   const callCtrlRef = useRef<LiveCallController | null>(null);
+  const lastHiddenAtRef = useRef<number>(0);
   const prevMsgCountRef = useRef<number>(0);
 
   const [qrOpen, setQrOpen] = useState(false);
@@ -480,11 +484,54 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [activeCall?.phase, activeCall?.callId]);
 
+  // Keep-alive foreground service on Android so ColorOS/Android keeps Firestore socket active
+  useEffect(() => {
+    const keepOn = Boolean(profile && emailVerified && (settings.backgroundService ?? true));
+    void setNativeKeepAlive(keepOn);
+  }, [profile?.uid, emailVerified, settings.backgroundService]);
+
+  // Reconnect Firestore WebChannel immediately after Android background resume (fixes stalled calls/msgs!)
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.hidden) {
+        lastHiddenAtRef.current = Date.now();
+      } else {
+        const awayMs = lastHiddenAtRef.current ? Date.now() - lastHiddenAtRef.current : 0;
+        if (awayMs > 2500) {
+          void reconnectFirestore();
+        }
+        if (profile && emailVerified) {
+          void setUserPresence(profile.uid, true).catch(() => {});
+        }
+      }
+    };
+    const onNativeResume = () => {
+      const awayMs = lastHiddenAtRef.current ? Date.now() - lastHiddenAtRef.current : 5000;
+      if (awayMs > 2500) {
+        void reconnectFirestore();
+      }
+      if (profile && emailVerified) {
+        void setUserPresence(profile.uid, true).catch(() => {});
+        void consumePendingNotificationChatId().then((pending) => {
+          if (pending) window.__textifyOpenChat?.(pending);
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('textify-resume', onNativeResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden);
+      window.removeEventListener('textify-resume', onNativeResume);
+    };
+  }, [profile?.uid, emailVerified]);
+
   const cleanupCallMedia = () => {
     callCtrlRef.current?.cleanup();
     callCtrlRef.current = null;
     setLocalStream(null);
     setRemoteStream(null);
+    setRemoteScreenFrame(null);
+    setLocalScreenPreview(null);
   };
 
   const handleStartCall = async (contact: {
@@ -536,6 +583,13 @@ export const App: React.FC = () => {
           setActiveCall(null);
           showToast('Call ended');
         },
+        onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
+        onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
+        onLocalScreenStopped: () => {
+          setLocalScreenPreview(null);
+          setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
+          showToast('Screen sharing stopped');
+        },
       });
       callCtrlRef.current = ctrl;
       setLocalStream(ctrl.localStream);
@@ -580,6 +634,13 @@ export const App: React.FC = () => {
           cleanupCallMedia();
           setActiveCall(null);
           showToast('Call ended');
+        },
+        onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
+        onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
+        onLocalScreenStopped: () => {
+          setLocalScreenPreview(null);
+          setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
+          showToast('Screen sharing stopped');
         },
       });
       callCtrlRef.current = ctrl;
@@ -643,10 +704,11 @@ export const App: React.FC = () => {
     }
     try {
       const screenStream = await ctrl.startScreenShare();
-      const track = screenStream.getVideoTracks()[0];
+      const track = screenStream?.getVideoTracks()[0];
       if (track) {
         track.onended = () => {
           void ctrl.stopScreenShare();
+          setLocalScreenPreview(null);
           setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
           showToast('Screen sharing stopped');
         };
@@ -1055,6 +1117,8 @@ export const App: React.FC = () => {
             contacts={chats}
             localStream={localStream}
             remoteStream={remoteStream}
+            remoteScreenFrame={remoteScreenFrame}
+            localScreenPreview={localScreenPreview}
             onMinimize={() => setActiveCall((prev) => (prev ? { ...prev, minimized: true } : null))}
             onToggleSpeaker={() =>
               setActiveCall((prev) => (prev ? { ...prev, speaker: !prev.speaker } : null))
