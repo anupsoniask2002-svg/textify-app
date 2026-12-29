@@ -23,13 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import type { CallType, ChatMessage, ChatThread, FontSizeMode } from '../types';
-import { TEXTIFY_STICKERS, getStickerById } from '../data/stickers';
+import { getStickerById } from '../data/stickers';
 import { Avatar } from '../components/Avatar';
+import { EmojiStickerPicker } from '../components/EmojiStickerPicker';
+import { VoiceMessagePlayer } from '../components/VoiceMessagePlayer';
 import { ChatWallpaperWaves } from '../components/TextifyLogo';
-import { dataUrlToBlob } from '../services/imageUtils';
+import { dataUrlToBlob, triggerHaptic } from '../services/imageUtils';
 import { formatDateDivider, formatDuration } from '../services/storage';
-
-const QUICK_EMOJIS = ['😊', '👍', '🙏', '🔥', '🎉', '❤️', '✅', '😂', '✨', '👀', '📁', '☕'];
 
 interface ChatScreenProps {
   myUid: string;
@@ -76,7 +76,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [pickerTab, setPickerTab] = useState<'stickers' | 'emoji'>('stickers');
   const [recording, setRecording] = useState(false);
   const [recordSec, setRecordSec] = useState(0);
   const [downloadedIds, setDownloadedIds] = useState<Record<string, 'loading' | 'done'>>({});
@@ -86,6 +85,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const endRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -164,14 +166,57 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }, 3200);
   };
 
+  const clearHoldTimer = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdStartPosRef.current = null;
+  };
+
+  const makeHoldHandlers = (msg: ChatMessage) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      holdStartPosRef.current = { x: e.clientX, y: e.clientY };
+      clearHoldTimer();
+      holdStartPosRef.current = { x: e.clientX, y: e.clientY };
+      holdTimerRef.current = window.setTimeout(() => {
+        holdTimerRef.current = null;
+        triggerHaptic(true, 30);
+        setSelectedMsg(msg);
+      }, 450);
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const start = holdStartPosRef.current;
+      if (!start) return;
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+        clearHoldTimer();
+      }
+    },
+    onPointerUp: clearHoldTimer,
+    onPointerCancel: clearHoldTimer,
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      clearHoldTimer();
+      setSelectedMsg(msg);
+    },
+  });
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(116, Math.max(24, el.scrollHeight))}px`;
+  }, [draft]);
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = draft.trim();
-    if (!text) return;
+    const text = draft.replace(/\s+$/, '');
+    if (!text.trim()) return;
     stopTypingNow();
     void onSendMessage(chat.id, text);
     setDraft('');
     setPickerOpen(false);
+    if (textareaRef.current) textareaRef.current.style.height = '24px';
   };
 
   const handleDownload = (msgId: string, fileName: string, url?: string) => {
@@ -477,53 +522,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         </div>
       )}
 
-      {/* Selected Message Action Strip */}
-      {selectedMsg && (
-        <div className="relative z-20 flex items-center justify-between px-4 py-2 bg-[var(--bg-peach)] border-b border-[var(--border-subtle)] text-[var(--ink-brand)]">
-          <span className="text-[13px] font-semibold truncate">
-            {selectedMsg.text
-              ? `"${selectedMsg.text.slice(0, 26)}"`
-              : selectedMsg.stickerId
-                ? 'Sticker'
-                : selectedMsg.attachment?.fileName}
-          </span>
-          <div className="flex items-center gap-1 shrink-0">
-            {selectedMsg.text && (
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(selectedMsg.text ?? '').catch(() => {});
-                  onToast('Message copied');
-                  setSelectedMsg(null);
-                }}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-peach-strong)]"
-                aria-label="Copy message"
-              >
-                <Copy size={15} />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                void onDeleteMessage(chat.id, selectedMsg.id);
-                setSelectedMsg(null);
-              }}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--danger)] hover:bg-[var(--bg-danger-soft)]"
-              aria-label="Delete message"
-            >
-              <Trash2 size={15} />
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedMsg(null)}
-              className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-peach-strong)]"
-              aria-label="Close message actions"
-            >
-              <X size={15} />
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Selected Message Action Strip removed — replaced by WhatsApp-style hold bottom sheet below */}
 
       {/* Messages List */}
       <main className="textify-scroll relative z-10 flex-1 px-3.5 py-3 flex flex-col gap-2">
@@ -570,15 +569,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 )}
                 <div className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
                   <div
-                    onClick={() => setSelectedMsg(isSelected ? null : msg)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        setSelectedMsg(isSelected ? null : msg);
-                      }
-                    }}
-                    className={`flex flex-col items-end rounded-2xl p-1 ${
+                    {...makeHoldHandlers(msg)}
+                    className={`flex flex-col items-end rounded-2xl p-1 select-none ${
                       isSelected ? 'ring-2 ring-[var(--accent)]' : ''
                     }`}
                   >
@@ -608,15 +600,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               )}
               <div className={`flex ${isMe ? 'justify-end' : 'justify-start'}`}>
                 <div
-                  onClick={() => setSelectedMsg(isSelected ? null : msg)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      setSelectedMsg(isSelected ? null : msg);
-                    }
-                  }}
-                  className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-all ${
+                  {...makeHoldHandlers(msg)}
+                  className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-all select-none ${
                     isMe
                       ? 'bg-[var(--bg-bubble-out)] rounded-tr-[6px]'
                       : 'bg-[var(--bg-bubble-in)] rounded-tl-[6px]'
@@ -640,18 +625,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         />
                       )}
                       {msg.attachment.kind === 'audio' && msg.attachment.url ? (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-2 text-[12.5px] font-bold text-[var(--ink-brand)]">
-                            <Mic size={14} />
-                            <span>Voice note{msg.attachment.duration ? ` · ${msg.attachment.duration}` : ''}</span>
-                          </div>
-                          <audio
-                            controls
-                            src={msg.attachment.url}
-                            onClick={(e) => e.stopPropagation()}
-                            className="w-full max-w-[230px] h-9"
-                          />
-                        </div>
+                        <VoiceMessagePlayer
+                          msgId={msg.id}
+                          src={msg.attachment.url}
+                          durationLabel={msg.attachment.duration}
+                          isMe={isMe}
+                        />
                       ) : (
                         <div className="flex items-center gap-3">
                           <div className="flex h-12 w-10 shrink-0 flex-col items-center justify-center rounded-lg bg-[#E95B2A] text-white shadow-xs">
@@ -712,7 +691,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   ) : (
                     <div className="flex items-end gap-2 flex-wrap justify-end">
                       <p
-                        className={`${textSizeClass} leading-[1.4] text-[var(--ink-primary)] break-words flex-1 min-w-[40px]`}
+                        className={`${textSizeClass} leading-[1.42] text-[var(--ink-primary)] whitespace-pre-wrap break-words flex-1 min-w-[40px]`}
                       >
                         {msg.text?.startsWith('My location: https://') ? (
                           <a
@@ -745,75 +724,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <div ref={endRef} className="h-1" />
       </main>
 
-      {/* Stickers + Emoji Picker Popover */}
+      {/* Emoji / Stickers / Custom Emoji Packs Picker */}
       {pickerOpen && (
-        <div className="relative z-20 mx-3 mb-2 rounded-2xl bg-[var(--bg-surface)] p-3 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]">
-          <div className="grid grid-cols-2 gap-1.5 rounded-full bg-[var(--bg-card)] p-1 mb-2.5">
-            <button
-              type="button"
-              onClick={() => setPickerTab('stickers')}
-              className={`flex items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-bold ${
-                pickerTab === 'stickers'
-                  ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
-                  : 'text-[var(--ink-secondary)]'
-              }`}
-            >
-              <Sticker size={14} />
-              <span>Stickers</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setPickerTab('emoji')}
-              className={`flex items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-bold ${
-                pickerTab === 'emoji'
-                  ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
-                  : 'text-[var(--ink-secondary)]'
-              }`}
-            >
-              <Smile size={14} />
-              <span>Emoji</span>
-            </button>
-          </div>
-
-          {pickerTab === 'stickers' ? (
-            <div className="grid grid-cols-4 gap-2 max-h-[196px] textify-scroll pr-0.5">
-              {TEXTIFY_STICKERS.map((stk) => (
-                <button
-                  key={stk.id}
-                  type="button"
-                  onClick={() => {
-                    void onSendSticker(chat.id, stk.id, stk.label);
-                    setPickerOpen(false);
-                  }}
-                  className="flex flex-col items-center gap-1 rounded-xl p-1.5 hover:bg-[var(--bg-peach)] pressable"
-                  aria-label={`Send ${stk.label} sticker`}
-                >
-                  <div
-                    className="w-14 h-14"
-                    dangerouslySetInnerHTML={{ __html: stk.svg }}
-                  />
-                  <span className="text-[10px] font-bold text-[var(--ink-secondary)] truncate w-full text-center">
-                    {stk.label}
-                  </span>
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="grid grid-cols-6 gap-1.5">
-              {QUICK_EMOJIS.map((em) => (
-                <button
-                  key={em}
-                  type="button"
-                  onClick={() => setDraft((d) => d + em)}
-                  className="h-10 rounded-xl text-[20px] hover:bg-[var(--bg-peach)] pressable"
-                  aria-label={`Insert ${em}`}
-                >
-                  {em}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <EmojiStickerPicker
+          onInsertEmoji={(em) => handleDraftChange(draft + em)}
+          onSendSticker={(id, label) => {
+            void onSendSticker(chat.id, id, label);
+            setPickerOpen(false);
+          }}
+          onSendCustomImage={(file) => {
+            void onSendFile(chat.id, file);
+            setPickerOpen(false);
+          }}
+          onToast={onToast}
+        />
       )}
 
       {/* Attach Action Tray */}
@@ -845,7 +769,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             type="button"
             onClick={() => {
               setAttachOpen(false);
-              setPickerTab('stickers');
               setPickerOpen(true);
             }}
             className="flex flex-col items-center gap-1.5 rounded-xl py-2.5 hover:bg-[var(--bg-peach)] pressable"
@@ -933,14 +856,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             </button>
           </div>
         ) : (
-          <div className="flex h-11 flex-1 items-center gap-1.5 rounded-full bg-[var(--bg-surface)] pl-4 pr-2 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)] shadow-[var(--shadow-soft)]">
-            <input
-              type="text"
+          <div className="flex min-h-[44px] flex-1 items-end gap-1.5 rounded-[24px] bg-[var(--bg-surface)] pl-4 pr-2 py-2 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)] shadow-[var(--shadow-soft)]">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              enterKeyHint="enter"
               value={draft}
               onChange={(e) => handleDraftChange(e.target.value)}
+              onKeyDown={(e) => {
+                // Plain Enter inserts a new line; Ctrl/Cmd+Enter sends (desktop convenience)
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSubmit();
+                }
+              }}
               onBlur={stopTypingNow}
-              placeholder="Message..."
-              className="min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+              placeholder="Message…"
+              className="min-w-0 flex-1 resize-none bg-transparent text-[15px] leading-[1.38] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-[2px]"
             />
             <button
               type="button"
@@ -948,15 +880,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 setPickerOpen((v) => !v);
                 setAttachOpen(false);
               }}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] pressable"
-              aria-label="Open stickers and emojis"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+              aria-label="Open emojis, stickers and packs"
             >
               <Smile size={20} strokeWidth={1.9} />
             </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] pressable"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
               aria-label="Attach a file"
             >
               <Paperclip size={19} strokeWidth={1.9} />
@@ -992,6 +924,64 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </button>
         )}
       </form>
+      )}
+
+      {/* WhatsApp-style Hold Message Action Sheet */}
+      {selectedMsg && (
+        <div
+          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          onClick={() => setSelectedMsg(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+          >
+            <div className="rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[13.5px] text-[var(--ink-secondary)] line-clamp-2 whitespace-pre-wrap">
+              {selectedMsg.text
+                ? selectedMsg.text
+                : selectedMsg.stickerId
+                  ? 'Sticker message'
+                  : selectedMsg.attachment?.kind === 'audio'
+                    ? `Voice note (${selectedMsg.attachment.duration || selectedMsg.attachment.fileSize})`
+                    : `Attachment: ${selectedMsg.attachment?.fileName || 'File'}`}
+            </div>
+
+            {selectedMsg.text && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(selectedMsg.text ?? '').catch(() => {});
+                  onToast('Message copied');
+                  setSelectedMsg(null);
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[14.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+              >
+                <Copy size={18} className="text-[var(--ink-brand)]" />
+                <span>Copy text</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                void onDeleteMessage(chat.id, selectedMsg.id);
+                setSelectedMsg(null);
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-[14.5px] font-bold text-[var(--danger)] pressable"
+            >
+              <Trash2 size={18} />
+              <span>Delete message</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectedMsg(null)}
+              className="w-full rounded-2xl bg-[var(--bg-surface)] py-3 text-[14px] font-bold text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] pressable"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );
