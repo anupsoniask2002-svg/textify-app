@@ -18,6 +18,7 @@ import {
   Smile,
   Sticker,
   Trash2,
+  UserRound,
   Video,
   X,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ interface ChatScreenProps {
   onClearChat: (chatId: string) => void | Promise<void>;
   onStartCall: (type: CallType) => void;
   onViewCallInfo: () => void;
+  onViewProfile: () => void;
   onToast: (msg: string) => void;
   hasMiniCallBar?: boolean;
 }
@@ -62,6 +64,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onClearChat,
   onStartCall,
   onViewCallInfo,
+  onViewProfile,
   onToast,
   hasMiniCallBar = false,
 }) => {
@@ -269,30 +272,37 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <ArrowLeft size={21} strokeWidth={2.2} />
         </button>
 
-        <Avatar
-          src={chat.avatar}
-          name={chat.name}
-          size={40}
-          isGroup={chat.isGroup}
-          className="shrink-0"
-        />
+        <button
+          type="button"
+          onClick={onViewProfile}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl py-1 pr-2 text-left hover:bg-[var(--bg-peach)]/55 pressable"
+          aria-label={`View ${chat.name}'s profile`}
+        >
+          <Avatar
+            src={chat.avatar}
+            name={chat.name}
+            size={40}
+            isGroup={chat.isGroup}
+            className="shrink-0"
+          />
 
-        <div className="min-w-0 flex-1 pl-1">
-          <h2 className="text-[16px] font-bold tracking-[-0.01em] text-[var(--ink-primary)] truncate leading-tight">
-            {chat.name}
-          </h2>
-          <div className="flex items-center gap-1.5 mt-0.5">
-            {chat.online && !chat.isGroup && (
-              <span
-                className="inline-block w-2 h-2 rounded-full bg-[var(--online)]"
-                aria-hidden="true"
-              />
-            )}
-            <span className="text-[12px] font-medium text-[var(--ink-secondary)] truncate">
-              {chat.isGroup ? chat.lastSeen : chat.online ? 'Online' : chat.lastSeen}
-            </span>
+          <div className="min-w-0 flex-1 pl-0.5">
+            <h2 className="text-[16px] font-bold tracking-[-0.01em] text-[var(--ink-primary)] truncate leading-tight">
+              {chat.name}
+            </h2>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              {chat.online && !chat.isGroup && (
+                <span
+                  className="inline-block w-2 h-2 rounded-full bg-[var(--online)]"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="text-[12px] font-medium text-[var(--ink-secondary)] truncate">
+                {chat.isGroup ? chat.lastSeen : chat.online ? 'Online' : chat.lastSeen}
+              </span>
+            </div>
           </div>
-        </div>
+        </button>
 
         <button
           type="button"
@@ -336,6 +346,18 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 role="menu"
                 className="absolute right-0 top-11 z-40 w-44 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onViewProfile();
+                  }}
+                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                >
+                  <UserRound size={15} />
+                  <span>View profile</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
