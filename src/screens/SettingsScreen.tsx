@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import gsap from 'gsap';
+import { useGSAP } from '@gsap/react';
 import {
   ArrowLeft,
   Bell,
@@ -69,6 +71,8 @@ interface SettingsScreenProps {
 
 const LANGUAGES = ['English', 'हिन्दी (Hindi)', 'Español', 'Français', 'Deutsch'];
 
+gsap.registerPlugin(useGSAP);
+
 const ToggleRow: React.FC<{
   title: string;
   desc: string;
@@ -122,6 +126,29 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
   const [batteryOk, setBatteryOk] = useState<boolean>(true);
+  const listScopeRef = useRef<HTMLElement>(null);
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add('(prefers-reduced-motion: no-preference)', () => {
+        gsap.fromTo(
+          '.settings-row-anim',
+          { y: 12, opacity: 0 },
+          {
+            y: 0,
+            opacity: 1,
+            duration: 0.28,
+            stagger: 0.022,
+            ease: 'power2.out',
+            clearProps: 'transform,opacity',
+          }
+        );
+      });
+      return () => mm.revert();
+    },
+    { scope: listScopeRef }
+  );
 
   const refreshNotifStatus = useCallback(() => {
     void isSystemNotificationsEnabled().then(setSysNotifEnabled);
@@ -460,6 +487,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     void showSystemNotification({
                       title: 'Textify test notification',
                       body: 'Message & call alerts are working!',
+                      dedupKey: `test:${Date.now()}`,
                       sound: settings.messageSounds,
                       vibrate: settings.vibration,
                     }).then((res) => {
@@ -668,7 +696,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   };
 
   return (
-    <div className="relative flex flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
+    <div className="screen-enter relative flex flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
       {/* Header */}
       <header
         className={`${
@@ -688,9 +716,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </h1>
       </header>
 
-      <main className="textify-scroll flex-1 px-4 pb-8">
+      <main ref={listScopeRef} className="textify-scroll flex-1 px-4 pb-8">
         {/* Profile Card matching Settings mockup */}
-        <section className="flex items-center gap-3.5 rounded-[24px] bg-[var(--bg-card)] p-4 mb-3">
+        <section className="settings-row-anim flex items-center gap-3.5 rounded-[24px] bg-[var(--bg-card)] p-4 mb-3">
           <Avatar src={profile.avatar} name={profile.name} size={74} />
 
           <div className="min-w-0 flex-1">
@@ -725,7 +753,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         {/* All 11 Exact Settings Rows */}
         <ul className="divide-y divide-[var(--border-subtle)]">
           {items.map(({ id, title, subtitle, Icon }) => (
-            <li key={id}>
+            <li key={id} className="settings-row-anim">
               <button
                 type="button"
                 onClick={() => setSheet(id)}
@@ -766,12 +794,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       {/* Setting Detail Bottom Sheet */}
       {sheet && (
         <div
-          className="absolute inset-0 z-40 flex items-end justify-center bg-black/30 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-40 flex items-end justify-center bg-black/30 backdrop-blur-[2px]"
           onClick={() => setSheet(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-h-[82%] flex flex-col rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
+            className="sheet-up w-full max-h-[82%] flex flex-col rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
           >
             <div className="flex items-center justify-between mb-4 shrink-0">
               <h2 className="text-[19px] font-extrabold text-[var(--ink-brand)] capitalize">
@@ -794,14 +822,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       {/* Delete Account Confirmation */}
       {confirmDeleteAcc && (
         <div
-          className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
           onClick={() => {
             if (!deletingAcc) setConfirmDeleteAcc(false);
           }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[330px] rounded-3xl bg-[var(--bg-surface)] p-6 text-center shadow-2xl ring-1 ring-[var(--border-subtle)]"
+            className="modal-pop w-full max-w-[330px] rounded-3xl bg-[var(--bg-surface)] p-6 text-center shadow-2xl ring-1 ring-[var(--border-subtle)]"
           >
             <h2 className="text-[19px] font-extrabold text-[var(--danger)]">
               Delete account permanently?
@@ -850,12 +878,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       {/* Logout / Reset Demo Confirmation */}
       {confirmLogout && (
         <div
-          className="absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
+          className="sheet-backdrop absolute inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]"
           onClick={() => setConfirmLogout(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[330px] rounded-3xl bg-[var(--bg-surface)] p-6 text-center shadow-2xl ring-1 ring-[var(--border-subtle)]"
+            className="modal-pop w-full max-w-[330px] rounded-3xl bg-[var(--bg-surface)] p-6 text-center shadow-2xl ring-1 ring-[var(--border-subtle)]"
           >
             <h2 className="text-[19px] font-extrabold text-[var(--ink-brand)]">
               Log out of Textify?
