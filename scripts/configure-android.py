@@ -1,9 +1,33 @@
 from pathlib import Path
+import re
 
-# 1. AndroidManifest permissions & Foreground Services (Camera, Mic, Notifications,
-#    MediaProjection Screen Share, RemoteMessaging Keep-Alive, Battery Optimization, Gmail)
+# 1. AndroidManifest permissions, FCM MessagingService & defaults (NO persistent keep-alive service!)
 manifest = Path("android/app/src/main/AndroidManifest.xml")
 txt = manifest.read_text()
+
+# Remove deprecated keep-alive / battery / boot permissions if present from older runs
+for legacy_perm in [
+    "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+]:
+    txt = re.sub(
+        rf'\s*<uses-permission[^>]*android:name="{re.escape(legacy_perm)}"[^>]*/>',
+        "",
+        txt,
+    )
+
+# Remove legacy keep-alive service & boot receiver if present
+txt = re.sub(
+    r'\s*<service[^>]*android:name="\.TextifyKeepAliveService"[\s\S]*?/>',
+    "",
+    txt,
+)
+txt = re.sub(
+    r'\s*<receiver[^>]*android:name="\.BootReceiver"[\s\S]*?</receiver>',
+    "",
+    txt,
+)
 
 required_perms = [
     '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
@@ -17,9 +41,6 @@ required_perms = [
     '    <uses-permission android:name="android.permission.WAKE_LOCK" />',
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />',
-    '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />',
-    '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
-    '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
     '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
 ]
 
@@ -44,29 +65,45 @@ if missing_perms:
         )
     txt = txt.replace("</manifest>", extras + "</manifest>")
 
-services_block = """        <service
-            android:name=".ScreenShareService"
-            android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
-        <service
-            android:name=".TextifyKeepAliveService"
-            android:exported="false"
-            android:stopWithTask="false"
-            android:foregroundServiceType="remoteMessaging" />
-        <receiver
-            android:name=".BootReceiver"
-            android:enabled="true"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.textify.app.RESTART_KEEPALIVE" />
-            </intent-filter>
-        </receiver>
-    </application>"""
-
+app_components_block = ""
 if "ScreenShareService" not in txt:
-    txt = txt.replace("    </application>", services_block)
+    app_components_block += (
+        '        <service\n'
+        '            android:name=".ScreenShareService"\n'
+        '            android:exported="false"\n'
+        '            android:foregroundServiceType="mediaProjection" />\n'
+    )
+if "TextifyMessagingService" not in txt:
+    app_components_block += (
+        '        <service\n'
+        '            android:name=".TextifyMessagingService"\n'
+        '            android:exported="false">\n'
+        '            <intent-filter>\n'
+        '                <action android:name="com.google.firebase.MESSAGING_EVENT" />\n'
+        '            </intent-filter>\n'
+        '        </service>\n'
+    )
+if "com.google.firebase.messaging.default_notification_icon" not in txt:
+    app_components_block += (
+        '        <meta-data\n'
+        '            android:name="com.google.firebase.messaging.default_notification_icon"\n'
+        '            android:resource="@drawable/ic_stat_textify" />\n'
+    )
+if "com.google.firebase.messaging.default_notification_color" not in txt:
+    app_components_block += (
+        '        <meta-data\n'
+        '            android:name="com.google.firebase.messaging.default_notification_color"\n'
+        '            android:resource="@color/textify_notif_accent" />\n'
+    )
+if "com.google.firebase.messaging.default_notification_channel_id" not in txt:
+    app_components_block += (
+        '        <meta-data\n'
+        '            android:name="com.google.firebase.messaging.default_notification_channel_id"\n'
+        '            android:value="textify_msg_sv" />\n'
+    )
+
+if app_components_block:
+    txt = txt.replace("    </application>", app_components_block + "    </application>")
 
 if "showWhenLocked" not in txt and 'android:name=".MainActivity"' in txt:
     txt = txt.replace(
@@ -77,11 +114,45 @@ if "showWhenLocked" not in txt and 'android:name=".MainActivity"' in txt:
 
 manifest.write_text(txt)
 
-# 2. Disable aggressive R8 shrinking so Capacitor WebView bridge stays intact
+# 2. Disable aggressive R8 shrinking + add Firebase Messaging & WorkManager dependencies
 gradle = Path("android/app/build.gradle")
-gradle.write_text(gradle.read_text().replace("minifyEnabled true", "minifyEnabled false"))
+g_txt = gradle.read_text().replace("minifyEnabled true", "minifyEnabled false")
 
-# 3. Monochrome white 24x24dp notification small icon (prevents adaptive-icon drops on ColorOS/Android 12+)
+fcm_deps = (
+    "    implementation platform('com.google.firebase:firebase-bom:33.7.0')\n"
+    "    implementation 'com.google.firebase:firebase-messaging'\n"
+    "    implementation 'androidx.work:work-runtime:2.9.1'\n"
+)
+if "com.google.firebase:firebase-messaging" not in g_txt:
+    anchor = "dependencies {\n"
+    if anchor in g_txt:
+        g_txt = g_txt.replace(anchor, anchor + fcm_deps, 1)
+    else:
+        g_txt += "\ndependencies {\n" + fcm_deps + "}\n"
+
+gradle.write_text(g_txt)
+
+# 3. Ensure Notification Accent Color exists in res/values/colors.xml
+colors_xml = Path("android/app/src/main/res/values/colors.xml")
+colors_xml.parent.mkdir(parents=True, exist_ok=True)
+if colors_xml.exists():
+    c_txt = colors_xml.read_text()
+    if "textify_notif_accent" not in c_txt:
+        c_txt = c_txt.replace(
+            "</resources>",
+            '    <color name="textify_notif_accent">#EF8826</color>\n</resources>',
+        )
+        colors_xml.write_text(c_txt)
+else:
+    colors_xml.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="textify_notif_accent">#EF8826</color>
+</resources>
+"""
+    )
+
+# 3b. Monochrome white 24x24dp notification small icon (prevents adaptive-icon drops on ColorOS/Android 12+)
 stat_icon = Path("android/app/src/main/res/drawable/ic_stat_textify.xml")
 stat_icon.parent.mkdir(parents=True, exist_ok=True)
 stat_icon.write_text(
@@ -98,7 +169,7 @@ stat_icon.write_text(
 """
 )
 
-# 3b. Unstretched layer-list splash drawable (fixed dp centered logo, NEVER squeezed!)
+# 3c. Unstretched layer-list splash drawable (fixed dp centered logo, NEVER squeezed!)
 splash_layer = Path("android/app/src/main/res/drawable/splash_layer.xml")
 splash_layer.parent.mkdir(parents=True, exist_ok=True)
 splash_layer.write_text(
@@ -118,7 +189,7 @@ splash_layer.write_text(
 """
 )
 
-# 3c. Android 12+ native launch splash theme (#FFFBF6 + Textify logo, zero blue Capacitor X or stretch!)
+# 3d. Android 12+ native launch splash theme (#FFFBF6 + Textify logo, zero blue Capacitor X or stretch!)
 styles_v31 = Path("android/app/src/main/res/values-v31/styles.xml")
 styles_v31.parent.mkdir(parents=True, exist_ok=True)
 styles_v31.write_text(
@@ -170,6 +241,15 @@ if styles_xml.exists():
         if bar_target in s_txt:
             s_txt = s_txt.replace(bar_target, bar_repl, 1)
     styles_xml.write_text(s_txt)
+
+# Clean up any legacy Java files if re-running locally on an existing android/ dir
+for legacy_file in [
+    "android/app/src/main/java/com/textify/app/TextifyKeepAliveService.java",
+    "android/app/src/main/java/com/textify/app/BootReceiver.java",
+]:
+    p = Path(legacy_file)
+    if p.exists():
+        p.unlink()
 
 # 4. Native Android MediaProjection Foreground Service (real screen capture inside APK!)
 screen_service = Path("android/app/src/main/java/com/textify/app/ScreenShareService.java")
@@ -439,30 +519,18 @@ public class ScreenShareService extends Service {
 """
 )
 
-# 5. Native Java Background Sync Engine (runs independently of WebView so messages,
-#    double-tick delivered receipts & incoming call alerts arrive even when swiped from Recents!)
-keepalive_service = Path("android/app/src/main/java/com/textify/app/TextifyKeepAliveService.java")
-keepalive_service.write_text(
+# 5. WorkManager worker that reliably marks BOTH the specific message doc and chat preview
+#    as "delivered" over Firestore REST (even when the app is closed / in Doze!).
+delivered_worker = Path("android/app/src/main/java/com/textify/app/DeliveredReceiptWorker.java")
+delivered_worker.write_text(
     """package com.textify.app;
 
-import android.app.AlarmManager;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.app.Service;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ServiceInfo;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
-import android.os.Build;
-import android.os.IBinder;
-import android.os.PowerManager;
-import android.os.SystemClock;
-import androidx.core.app.NotificationCompat;
+import androidx.annotation.NonNull;
+import androidx.work.Data;
+import androidx.work.Worker;
+import androidx.work.WorkerParameters;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -471,187 +539,104 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.util.HashSet;
-import java.util.Set;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
-public class TextifyKeepAliveService extends Service {
-    public static final String ACTION_START = "com.textify.app.KEEPALIVE_START";
-    public static final String ACTION_STOP = "com.textify.app.KEEPALIVE_STOP";
-    public static final String ACTION_RESTART = "com.textify.app.RESTART_KEEPALIVE";
-    public static final String PREFS = "textify_bg";
+public class DeliveredReceiptWorker extends Worker {
+    public static final String KEY_CHAT_ID = "chatId";
+    public static final String KEY_MSG_ID = "msgId";
 
-    private static final String CHANNEL_ID = "textify_keep_alive";
-    private static final int NOTIF_ID = 3010;
-
-    private volatile boolean running = false;
-    private volatile boolean pingsForbidden = false;
-    private volatile long lastPingsProbeMs = 0;
-    private Thread syncThread;
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
+    public DeliveredReceiptWorker(@NonNull Context context, @NonNull WorkerParameters params) {
+        super(context, params);
     }
 
+    @NonNull
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            running = false;
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } catch (Exception ignored) {}
-            stopSelf();
-            return START_NOT_STICKY;
+    public Result doWork() {
+        Data input = getInputData();
+        String chatId = input.getString(KEY_CHAT_ID);
+        String msgId = input.getString(KEY_MSG_ID);
+        if (chatId == null || chatId.isEmpty() || msgId == null || msgId.isEmpty()) {
+            return Result.success();
         }
-        ensureChannel();
-        Notification notif = buildNotification();
+
+        SharedPreferences prefs = getApplicationContext()
+            .getSharedPreferences(TextifyNativePlugin.PREFS, Context.MODE_PRIVATE);
+        String myUid = prefs.getString("uid", "");
+        String refreshToken = prefs.getString("refreshToken", "");
+        String apiKey = prefs.getString("apiKey", "");
+        String projectId = prefs.getString("projectId", "");
+        if (myUid.isEmpty() || refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) {
+            return Result.success();
+        }
+
+        String idToken = ensureFreshToken(prefs, apiKey, refreshToken, false);
+        if (idToken == null || idToken.isEmpty()) {
+            return Result.retry();
+        }
+
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
-            } else {
-                startForeground(NOTIF_ID, notif);
+            String base = "https://firestore.googleapis.com/v1/projects/" + projectId
+                + "/databases/(default)/documents/chats/" + URLEncoder.encode(chatId, "UTF-8");
+
+            // Step 1: Mark the specific message document as "delivered" (if sent by peer and still "sent")
+            String msgUrl = base + "/messages/" + URLEncoder.encode(msgId, "UTF-8");
+            RestResponse msgGet = httpGet(msgUrl, idToken);
+            if (msgGet.code == 401) {
+                idToken = ensureFreshToken(prefs, apiKey, refreshToken, true);
+                if (idToken == null || idToken.isEmpty()) return Result.retry();
+                msgGet = httpGet(msgUrl, idToken);
             }
-        } catch (Exception ignored) {
-            // Android 14/15 may block starting FGS directly from background/boot; fail safely
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        startSyncLoop();
-        return START_STICKY;
-    }
-
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        super.onTaskRemoved(rootIntent);
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (!prefs.getBoolean("enabled", true)) return;
-        if (prefs.getString("uid", "").isEmpty() || prefs.getString("refreshToken", "").isEmpty()) return;
-        try {
-            Intent restart = new Intent(this, BootReceiver.class);
-            restart.setAction(ACTION_RESTART);
-            int flags = PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE;
-            PendingIntent pi = PendingIntent.getBroadcast(this, 3011, restart, flags);
-            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (am != null) {
-                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 2500L, pi);
+            if (msgGet.code == 404 || msgGet.code == 403) {
+                return Result.success();
             }
-        } catch (Exception ignored) {}
-    }
-
-    @Override
-    public void onDestroy() {
-        running = false;
-        if (syncThread != null) {
-            syncThread.interrupt();
-            syncThread = null;
-        }
-        super.onDestroy();
-    }
-
-    private synchronized void startSyncLoop() {
-        if (running && syncThread != null && syncThread.isAlive()) return;
-        running = true;
-        syncThread = new Thread(this::loop, "TextifyBgSync");
-        syncThread.setDaemon(true);
-        syncThread.start();
-    }
-
-    private void loop() {
-        while (running) {
-            long delayMs = 10_000L;
-            try {
-                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-                boolean enabled = prefs.getBoolean("enabled", true);
-                String uid = prefs.getString("uid", "");
-                String refreshToken = prefs.getString("refreshToken", "");
-                String apiKey = prefs.getString("apiKey", "");
-                String projectId = prefs.getString("projectId", "");
-
-                if (!enabled || uid.isEmpty() || refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) {
-                    delayMs = 15_000L;
-                } else if (MainActivity.isForeground) {
-                    // WebView onSnapshot handles foreground in real time with zero extra polling
-                    delayMs = 5_000L;
-                } else if (!isNetworkOnline()) {
-                    delayMs = 15_000L;
-                } else {
-                    boolean interactive = isScreenInteractive();
-                    String idToken = ensureFreshToken(prefs, apiKey, refreshToken);
-                    if (idToken != null && !idToken.isEmpty()) {
-                        long now = System.currentTimeMillis();
-                        if (pingsForbidden && now - lastPingsProbeMs > 15 * 60_000L) {
-                            pingsForbidden = false;
-                        }
-                        if (!pingsForbidden) {
-                            int status = pollPingsDoc(prefs, projectId, idToken, uid);
-                            if (status == 401) {
-                                prefs.edit().putLong("tokenExpiryMs", 0L).apply();
-                            } else if (status == 403) {
-                                pingsForbidden = true;
-                                lastPingsProbeMs = now;
-                                pollFallbackQueries(prefs, projectId, idToken, uid);
-                            }
-                            delayMs = interactive ? 10_000L : 20_000L;
-                        } else {
-                            pollFallbackQueries(prefs, projectId, idToken, uid);
-                            delayMs = interactive ? 30_000L : 60_000L;
-                        }
-                    } else {
-                        delayMs = 30_000L;
+            if (msgGet.code >= 500 || msgGet.code <= 0) {
+                return Result.retry();
+            }
+            if (msgGet.code == 200) {
+                JSONObject fields = new JSONObject(msgGet.body).optJSONObject("fields");
+                if (fields != null) {
+                    String senderId = readString(fields, "senderId");
+                    String status = readString(fields, "status");
+                    if (!myUid.equals(senderId) && "sent".equals(status)) {
+                        JSONObject payload = new JSONObject().put("fields", new JSONObject()
+                            .put("status", new JSONObject().put("stringValue", "delivered")));
+                        int patchCode = httpPatch(msgUrl + "?updateMask.fieldPaths=status", idToken, payload);
+                        if (patchCode >= 500 || patchCode <= 0) return Result.retry();
                     }
                 }
-            } catch (Exception ignored) {
-                delayMs = 20_000L;
             }
-            try {
-                Thread.sleep(delayMs);
-            } catch (InterruptedException ie) {
-                if (!running) break;
-            }
-        }
-    }
 
-    private boolean isNetworkOnline() {
-        try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return false;
-            Network net = cm.getActiveNetwork();
-            if (net == null) return false;
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            // Step 2: Update chat preview lastMessageStatus ONLY if still "sent" and matching this msgId
+            RestResponse chatGet = httpGet(base, idToken);
+            if (chatGet.code >= 500 || chatGet.code <= 0) {
+                return Result.retry();
+            }
+            if (chatGet.code == 200) {
+                JSONObject fields = new JSONObject(chatGet.body).optJSONObject("fields");
+                if (fields != null) {
+                    String lastSender = readString(fields, "lastMessageSenderId");
+                    String lastStatus = readString(fields, "lastMessageStatus");
+                    String lastId = readString(fields, "lastMessageId");
+                    boolean matches = lastId.isEmpty() || lastId.equals(msgId);
+                    if (matches && !myUid.equals(lastSender) && "sent".equals(lastStatus)) {
+                        JSONObject payload = new JSONObject().put("fields", new JSONObject()
+                            .put("lastMessageStatus", new JSONObject().put("stringValue", "delivered")));
+                        int patchCode = httpPatch(base + "?updateMask.fieldPaths=lastMessageStatus", idToken, payload);
+                        if (patchCode >= 500 || patchCode <= 0) return Result.retry();
+                    }
+                }
+            }
+            return Result.success();
         } catch (Exception ignored) {
-            return true;
+            return Result.retry();
         }
     }
 
-    private boolean isScreenInteractive() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            return pm == null || pm.isInteractive();
-        } catch (Exception ignored) {
-            return true;
-        }
-    }
-
-    private Set<String> loadBlockedIds(SharedPreferences prefs) {
-        Set<String> set = new HashSet<>();
-        try {
-            JSONArray arr = new JSONArray(prefs.getString("blockedIds", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                String v = arr.optString(i, "");
-                if (!v.isEmpty()) set.add(v);
-            }
-        } catch (Exception ignored) {}
-        return set;
-    }
-
-    private String ensureFreshToken(SharedPreferences prefs, String apiKey, String refreshToken) {
+    static String ensureFreshToken(SharedPreferences prefs, String apiKey, String refreshToken, boolean force) {
         String idToken = prefs.getString("idToken", "");
         long expiryMs = prefs.getLong("tokenExpiryMs", 0L);
         long now = System.currentTimeMillis();
-        if (!idToken.isEmpty() && now < expiryMs - 300_000L) {
+        if (!force && !idToken.isEmpty() && now < expiryMs - 300_000L) {
             return idToken;
         }
         HttpURLConnection conn = null;
@@ -685,93 +670,43 @@ public class TextifyKeepAliveService extends Service {
         } finally {
             if (conn != null) conn.disconnect();
         }
-        return idToken;
+        return force ? "" : idToken;
     }
 
-    private int pollPingsDoc(SharedPreferences prefs, String projectId, String idToken, String myUid) {
+    static RestResponse httpGet(String endpoint, String idToken) {
         HttpURLConnection conn = null;
         try {
-            String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
-                + "/databases/(default)/documents/pings/" + URLEncoder.encode(myUid, "UTF-8");
             conn = (HttpURLConnection) new URL(endpoint).openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
             conn.setRequestProperty("Authorization", "Bearer " + idToken);
             int code = conn.getResponseCode();
-            if (code != 200) return code;
+            String body = code == 200 ? readStream(conn.getInputStream()) : "";
+            return new RestResponse(code, body);
+        } catch (Exception ignored) {
+            return new RestResponse(-1, "");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
 
-            JSONObject doc = new JSONObject(readStream(conn.getInputStream()));
-            JSONObject fields = doc.optJSONObject("fields");
-            if (fields == null) return 200;
-
-            boolean sound = prefs.getBoolean("sound", true);
-            boolean vibrate = prefs.getBoolean("vibrate", true);
-            boolean callAlerts = prefs.getBoolean("callAlerts", true);
-            Set<String> blocked = loadBlockedIds(prefs);
-
-            // 1. Check incoming message ping
-            long msgAt = readLongField(fields, "lastMsgAt");
-            long savedMsgAt = prefs.getLong("lastMsgAt", 0L);
-            if (msgAt > 0) {
-                if (savedMsgAt == 0L) {
-                    prefs.edit().putLong("lastMsgAt", msgAt).apply();
-                } else if (msgAt > savedMsgAt) {
-                    String chatId = readStringField(fields, "lastMsgChatId");
-                    String msgId = readStringField(fields, "lastMsgId");
-                    String senderId = readStringField(fields, "lastMsgSenderId");
-                    String senderName = readStringField(fields, "lastMsgSenderName");
-                    String preview = readStringField(fields, "lastMsgPreview");
-                    prefs.edit().putLong("lastMsgAt", msgAt).apply();
-                    if (!myUid.equals(senderId) && !blocked.contains(senderId)) {
-                        String dedupKey = !msgId.isEmpty() ? msgId : (chatId + "|" + msgAt);
-                        TextifyNativePlugin.showNativeNotification(
-                            this,
-                            senderName.isEmpty() ? "Textify" : senderName,
-                            preview.isEmpty() ? "New message" : preview,
-                            chatId,
-                            false,
-                            sound,
-                            vibrate,
-                            dedupKey
-                        );
-                        if (!chatId.isEmpty()) {
-                            markChatDeliveredRest(projectId, idToken, chatId, myUid);
-                        }
-                    }
-                }
+    static int httpPatch(String endpoint, String idToken, JSONObject payload) {
+        HttpURLConnection conn = null;
+        try {
+            // POST + X-HTTP-Method-Override: PATCH because Android HttpURLConnection rejects raw PATCH
+            conn = (HttpURLConnection) new URL(endpoint).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+            conn.setRequestProperty("Authorization", "Bearer " + idToken);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setDoOutput(true);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
             }
-
-            // 2. Check incoming call ping
-            long callAt = readLongField(fields, "lastCallAt");
-            long savedCallAt = prefs.getLong("lastCallAt", 0L);
-            if (callAt > 0) {
-                if (savedCallAt == 0L) {
-                    prefs.edit().putLong("lastCallAt", callAt).apply();
-                } else if (callAt > savedCallAt) {
-                    String callId = readStringField(fields, "lastCallId");
-                    String callerId = readStringField(fields, "lastCallCallerId");
-                    String callerName = readStringField(fields, "lastCallCallerName");
-                    String callType = readStringField(fields, "lastCallType");
-                    prefs.edit().putLong("lastCallAt", callAt).apply();
-                    boolean fresh = System.currentTimeMillis() - callAt < 120_000L;
-                    if (fresh && callAlerts && !myUid.equals(callerId) && !blocked.contains(callerId)) {
-                        String typeLabel = "video".equals(callType) ? "video" : "voice";
-                        String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(callAt));
-                        TextifyNativePlugin.showNativeNotification(
-                            this,
-                            "Incoming " + typeLabel + " call",
-                            (callerName.isEmpty() ? "Friend" : callerName) + " is calling you…",
-                            "",
-                            true,
-                            sound,
-                            vibrate,
-                            dedupKey
-                        );
-                    }
-                }
-            }
-            return 200;
+            return conn.getResponseCode();
         } catch (Exception ignored) {
             return -1;
         } finally {
@@ -779,220 +714,12 @@ public class TextifyKeepAliveService extends Service {
         }
     }
 
-    private void pollFallbackQueries(SharedPreferences prefs, String projectId, String idToken, String myUid) {
-        boolean sound = prefs.getBoolean("sound", true);
-        boolean vibrate = prefs.getBoolean("vibrate", true);
-        boolean callAlerts = prefs.getBoolean("callAlerts", true);
-        Set<String> blocked = loadBlockedIds(prefs);
-
-        // Fallback: query chats directly if /pings security rules aren't deployed yet
-        try {
-            JSONObject body = new JSONObject();
-            JSONObject sq = new JSONObject();
-            sq.put("from", new JSONArray().put(new JSONObject().put("collectionId", "chats")));
-            sq.put("where", new JSONObject().put("fieldFilter", new JSONObject()
-                .put("field", new JSONObject().put("fieldPath", "participants"))
-                .put("op", "ARRAY_CONTAINS")
-                .put("value", new JSONObject().put("stringValue", myUid))));
-            body.put("structuredQuery", sq);
-
-            JSONArray arr = runQuery(projectId, idToken, body);
-            if (arr != null) {
-                long newestSeen = prefs.getLong("lastMsgAt", 0L);
-                long maxAt = newestSeen;
-                boolean seeding = (newestSeen == 0L);
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject doc = arr.optJSONObject(i) != null ? arr.optJSONObject(i).optJSONObject("document") : null;
-                    if (doc == null) continue;
-                    String fullName = doc.optString("name", "");
-                    String chatId = fullName.contains("/") ? fullName.substring(fullName.lastIndexOf('/') + 1) : "";
-                    JSONObject f = doc.optJSONObject("fields");
-                    if (f == null) continue;
-                    String senderId = readStringField(f, "lastMessageSenderId");
-                    String status = readStringField(f, "lastMessageStatus");
-                    String text = readStringField(f, "lastMessageText");
-                    long atMs = readTimestampMillis(f, "lastMessageAt");
-                    if (atMs > maxAt) maxAt = atMs;
-                    if (!seeding && atMs > newestSeen && !text.isEmpty() && !myUid.equals(senderId) && !blocked.contains(senderId)) {
-                        boolean isGroup = f.optJSONObject("isGroup") != null && f.optJSONObject("isGroup").optBoolean("booleanValue", false);
-                        String title = isGroup ? readStringField(f, "groupName") : readParticipantName(f, senderId);
-                        String msgId = readStringField(f, "lastMessageId");
-                        String dedupKey = !msgId.isEmpty() ? msgId : (chatId + "|" + atMs);
-                        TextifyNativePlugin.showNativeNotification(this, title.isEmpty() ? "Textify" : title, text, chatId, false, sound, vibrate, dedupKey);
-                        if ("sent".equals(status) && !chatId.isEmpty()) {
-                            markChatDeliveredRest(projectId, idToken, chatId, myUid);
-                        }
-                    }
-                }
-                if (maxAt > 0L) prefs.edit().putLong("lastMsgAt", maxAt).apply();
-            }
-        } catch (Exception ignored) {}
-
-        // Fallback: query calls directly
-        if (!callAlerts) return;
-        try {
-            JSONObject body = new JSONObject();
-            JSONObject sq = new JSONObject();
-            sq.put("from", new JSONArray().put(new JSONObject().put("collectionId", "calls")));
-            sq.put("where", new JSONObject().put("fieldFilter", new JSONObject()
-                .put("field", new JSONObject().put("fieldPath", "participants"))
-                .put("op", "ARRAY_CONTAINS")
-                .put("value", new JSONObject().put("stringValue", myUid))));
-            body.put("structuredQuery", sq);
-
-            JSONArray arr = runQuery(projectId, idToken, body);
-            if (arr != null) {
-                long savedCallAt = prefs.getLong("lastCallAt", 0L);
-                long maxCall = savedCallAt;
-                boolean seeding = (savedCallAt == 0L);
-                long now = System.currentTimeMillis();
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject doc = arr.optJSONObject(i) != null ? arr.optJSONObject(i).optJSONObject("document") : null;
-                    if (doc == null) continue;
-                    JSONObject f = doc.optJSONObject("fields");
-                    if (f == null) continue;
-                    String calleeId = readStringField(f, "calleeId");
-                    String callerId = readStringField(f, "callerId");
-                    String status = readStringField(f, "status");
-                    long callAt = readLongField(f, "callerCreatedAt");
-                    if (callAt <= 0L) callAt = readTimestampMillis(f, "createdAt");
-                    if (callAt > maxCall) maxCall = callAt;
-                    if (!seeding && callAt > savedCallAt && myUid.equals(calleeId) && "ringing".equals(status)
-                        && (now - callAt) < 120_000L && !blocked.contains(callerId)) {
-                        String callerName = readStringField(f, "callerName");
-                        String callType = readStringField(f, "type");
-                        String fullName = doc.optString("name", "");
-                        String callId = fullName.contains("/") ? fullName.substring(fullName.lastIndexOf('/') + 1) : "";
-                        String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(callAt));
-                        TextifyNativePlugin.showNativeNotification(
-                            this,
-                            "Incoming " + ("video".equals(callType) ? "video" : "voice") + " call",
-                            (callerName.isEmpty() ? "Friend" : callerName) + " is calling you…",
-                            "",
-                            true,
-                            sound,
-                            vibrate,
-                            dedupKey
-                        );
-                    }
-                }
-                if (maxCall > 0L) prefs.edit().putLong("lastCallAt", maxCall).apply();
-            }
-        } catch (Exception ignored) {}
-    }
-
-    private JSONArray runQuery(String projectId, String idToken, JSONObject body) {
-        HttpURLConnection conn = null;
-        try {
-            String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
-                + "/databases/(default)/documents:runQuery";
-            conn = (HttpURLConnection) new URL(endpoint).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Authorization", "Bearer " + idToken);
-            conn.setRequestProperty("Content-Type", "application/json");
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            if (conn.getResponseCode() == 200) {
-                return new JSONArray(readStream(conn.getInputStream()));
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-        return null;
-    }
-
-    private void markChatDeliveredRest(String projectId, String idToken, String chatId, String myUid) {
-        HttpURLConnection getConn = null;
-        HttpURLConnection patchConn = null;
-        try {
-            String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
-                + "/databases/(default)/documents/chats/" + URLEncoder.encode(chatId, "UTF-8");
-            getConn = (HttpURLConnection) new URL(endpoint).openConnection();
-            getConn.setRequestMethod("GET");
-            getConn.setConnectTimeout(6000);
-            getConn.setReadTimeout(6000);
-            getConn.setRequestProperty("Authorization", "Bearer " + idToken);
-            if (getConn.getResponseCode() != 200) return;
-            JSONObject doc = new JSONObject(readStream(getConn.getInputStream()));
-            JSONObject f = doc.optJSONObject("fields");
-            if (f == null) return;
-            String senderId = readStringField(f, "lastMessageSenderId");
-            String status = readStringField(f, "lastMessageStatus");
-            if (myUid.equals(senderId) || !"sent".equals(status)) return;
-
-            // Use POST + X-HTTP-Method-Override: PATCH because Android HttpURLConnection rejects raw PATCH
-            String patchUrl = endpoint + "?updateMask.fieldPaths=lastMessageStatus";
-            patchConn = (HttpURLConnection) new URL(patchUrl).openConnection();
-            patchConn.setRequestMethod("POST");
-            patchConn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
-            patchConn.setRequestProperty("Authorization", "Bearer " + idToken);
-            patchConn.setRequestProperty("Content-Type", "application/json");
-            patchConn.setConnectTimeout(6000);
-            patchConn.setReadTimeout(6000);
-            patchConn.setDoOutput(true);
-            JSONObject payload = new JSONObject().put("fields", new JSONObject()
-                .put("lastMessageStatus", new JSONObject().put("stringValue", "delivered")));
-            try (OutputStream os = patchConn.getOutputStream()) {
-                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            patchConn.getResponseCode();
-        } catch (Exception ignored) {
-        } finally {
-            if (getConn != null) getConn.disconnect();
-            if (patchConn != null) patchConn.disconnect();
-        }
-    }
-
-    private static String readStringField(JSONObject fields, String key) {
+    static String readString(JSONObject fields, String key) {
         JSONObject v = fields.optJSONObject(key);
         return v == null ? "" : v.optString("stringValue", "");
     }
 
-    private static String readParticipantName(JSONObject fields, String senderId) {
-        try {
-            JSONObject pp = fields.optJSONObject("participantProfiles");
-            JSONObject ppFields = pp != null ? pp.optJSONObject("mapValue") : null;
-            ppFields = ppFields != null ? ppFields.optJSONObject("fields") : null;
-            JSONObject senderObj = ppFields != null ? ppFields.optJSONObject(senderId) : null;
-            JSONObject sFields = senderObj != null ? senderObj.optJSONObject("mapValue") : null;
-            sFields = sFields != null ? sFields.optJSONObject("fields") : null;
-            String n = sFields != null ? readStringField(sFields, "name") : "";
-            return n.isEmpty() ? "New message" : n;
-        } catch (Exception ignored) {
-            return "New message";
-        }
-    }
-
-    private static long readLongField(JSONObject fields, String key) {
-        JSONObject v = fields.optJSONObject(key);
-        if (v == null) return 0L;
-        if (v.has("integerValue")) {
-            try { return Long.parseLong(v.optString("integerValue", "0")); } catch (Exception ignored) {}
-        }
-        if (v.has("doubleValue")) return (long) v.optDouble("doubleValue", 0.0);
-        return 0L;
-    }
-
-    private static long readTimestampMillis(JSONObject fields, String key) {
-        JSONObject v = fields.optJSONObject(key);
-        if (v == null) return 0L;
-        if (v.has("integerValue") || v.has("doubleValue")) return readLongField(fields, key);
-        String ts = v.optString("timestampValue", "");
-        if (ts.isEmpty()) return 0L;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                return java.time.Instant.parse(ts).toEpochMilli();
-            }
-        } catch (Exception ignored) {}
-        return 0L;
-    }
-
-    private static String readStream(InputStream is) throws Exception {
+    static String readStream(InputStream is) throws Exception {
         StringBuilder sb = new StringBuilder();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
@@ -1001,83 +728,226 @@ public class TextifyKeepAliveService extends Service {
         return sb.toString();
     }
 
-    private void ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm == null) return;
-        NotificationChannel ch = new NotificationChannel(
-            CHANNEL_ID,
-            "Background connection",
-            NotificationManager.IMPORTANCE_LOW
-        );
-        ch.setDescription("Keeps Textify connected for messages and calls even when closed");
-        ch.setSound(null, null);
-        ch.enableVibration(false);
-        ch.setShowBadge(false);
-        nm.createNotificationChannel(ch);
-    }
-
-    private Notification buildNotification() {
-        Intent open = new Intent(this, MainActivity.class);
-        open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        PendingIntent pi = PendingIntent.getActivity(this, 3010, open, piFlags);
-
-        return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_textify)
-            .setColor(0xFFEF8826)
-            .setContentTitle("Textify")
-            .setContentText("Connected · Ready for messages & calls")
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setOngoing(true)
-            .setSilent(true)
-            .setContentIntent(pi)
-            .build();
+    static final class RestResponse {
+        final int code;
+        final String body;
+        RestResponse(int code, String body) {
+            this.code = code;
+            this.body = body;
+        }
     }
 }
 """
 )
 
-# 5b. BootReceiver: restart native background sync after reboot/update/task removal (Android 15 safe!)
-boot_receiver = Path("android/app/src/main/java/com/textify/app/BootReceiver.java")
-boot_receiver.write_text(
+# 6. FirebaseMessagingService: true OS-level wake-up for closed/Doze/Recents-removed apps!
+messaging_service = Path("android/app/src/main/java/com/textify/app/TextifyMessagingService.java")
+messaging_service.write_text(
     """package com.textify.app;
 
-import android.content.BroadcastReceiver;
-import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
-import androidx.core.content.ContextCompat;
+import androidx.annotation.NonNull;
+import androidx.work.BackoffPolicy;
+import androidx.work.Constraints;
+import androidx.work.Data;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.NetworkType;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkManager;
+import com.google.firebase.messaging.FirebaseMessagingService;
+import com.google.firebase.messaging.RemoteMessage;
+import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-public class BootReceiver extends BroadcastReceiver {
+public class TextifyMessagingService extends FirebaseMessagingService {
+
     @Override
-    public void onReceive(Context context, Intent intent) {
-        if (context == null || intent == null) return;
-        String action = intent.getAction();
-        if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
-            && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
-            && !TextifyKeepAliveService.ACTION_RESTART.equals(action)) {
+    public void onNewToken(@NonNull String token) {
+        super.onNewToken(token);
+        if (token.isEmpty()) return;
+        SharedPreferences prefs = getSharedPreferences(TextifyNativePlugin.PREFS, MODE_PRIVATE);
+        String deviceId = TextifyNativePlugin.getOrCreateDeviceId(this);
+        prefs.edit().putString("fcmToken", token).apply();
+
+        // Notify WebView immediately if running
+        TextifyNativePlugin.emitFcmToken(token, deviceId);
+
+        // Also persist rotated token directly via Firestore REST if signed in (works even when app is closed!)
+        String uid = prefs.getString("uid", "");
+        String refreshToken = prefs.getString("refreshToken", "");
+        String apiKey = prefs.getString("apiKey", "");
+        String projectId = prefs.getString("projectId", "");
+        boolean callAlerts = prefs.getBoolean("callAlerts", true);
+        if (uid.isEmpty() || refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) {
             return;
         }
-        SharedPreferences prefs = context.getSharedPreferences(TextifyKeepAliveService.PREFS, Context.MODE_PRIVATE);
-        boolean enabled = prefs.getBoolean("enabled", true);
-        String uid = prefs.getString("uid", "");
-        String refresh = prefs.getString("refreshToken", "");
-        if (!enabled || uid.isEmpty() || refresh.isEmpty()) return;
         try {
-            Intent svc = new Intent(context, TextifyKeepAliveService.class);
-            svc.setAction(TextifyKeepAliveService.ACTION_START);
-            ContextCompat.startForegroundService(context, svc);
+            String idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, false);
+            if (idToken == null || idToken.isEmpty()) return;
+
+            SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+            iso.setTimeZone(TimeZone.getTimeZone("UTC"));
+            String nowIso = iso.format(new Date());
+
+            String endpoint = "https://firestore.googleapis.com/v1/projects/" + projectId
+                + "/databases/(default)/documents/users/" + URLEncoder.encode(uid, "UTF-8")
+                + "/devices/" + URLEncoder.encode(deviceId, "UTF-8")
+                + "?updateMask.fieldPaths=token"
+                + "&updateMask.fieldPaths=platform"
+                + "&updateMask.fieldPaths=callAlerts"
+                + "&updateMask.fieldPaths=updatedAt";
+
+            JSONObject fields = new JSONObject()
+                .put("token", new JSONObject().put("stringValue", token))
+                .put("platform", new JSONObject().put("stringValue", "android"))
+                .put("callAlerts", new JSONObject().put("booleanValue", callAlerts))
+                .put("updatedAt", new JSONObject().put("timestampValue", nowIso));
+
+            int code = DeliveredReceiptWorker.httpPatch(endpoint, idToken, new JSONObject().put("fields", fields));
+            if (code == 401) {
+                idToken = DeliveredReceiptWorker.ensureFreshToken(prefs, apiKey, refreshToken, true);
+                if (idToken != null && !idToken.isEmpty()) {
+                    DeliveredReceiptWorker.httpPatch(endpoint, idToken, new JSONObject().put("fields", fields));
+                }
+            }
         } catch (Exception ignored) {
-            // Safely ignore ForegroundServiceStartNotAllowedException on Android 14/15
+            // Next app launch will re-register the cached token cleanly
+        }
+    }
+
+    @Override
+    public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
+        super.onMessageReceived(remoteMessage);
+        Map<String, String> data = remoteMessage.getData();
+        if (data == null || data.isEmpty()) return;
+
+        SharedPreferences prefs = getSharedPreferences(TextifyNativePlugin.PREFS, MODE_PRIVATE);
+        String myUid = prefs.getString("uid", "");
+        if (myUid.isEmpty()) return;
+
+        String type = safe(data.get("type"));
+        String chatId = safe(data.get("chatId"));
+        String msgId = safe(data.get("msgId"));
+        String callId = safe(data.get("callId"));
+        String senderId = safe(data.get("senderId"));
+        String title = safe(data.get("title"));
+        String body = safe(data.get("body"));
+        boolean isCall = "call".equals(type) || "1".equals(safe(data.get("isCall")));
+        long tsMs = parseLong(data.get("ts"));
+
+        // Self-push & blocked-user safety guards
+        if (!senderId.isEmpty() && myUid.equals(senderId)) return;
+        if (!senderId.isEmpty() && loadBlockedIds(prefs).contains(senderId)) return;
+
+        boolean sound = prefs.getBoolean("sound", true);
+        boolean vibrate = prefs.getBoolean("vibrate", true);
+        boolean callAlerts = prefs.getBoolean("callAlerts", true);
+
+        if (isCall) {
+            if (!callAlerts) return;
+            // Drop expired ringing pushes (older than 90s)
+            if (tsMs > 0 && (System.currentTimeMillis() - tsMs) > 90_000L) return;
+            // When app is visible, IncomingCallModal handles ringing in-app without duplicate shade alert
+            if (MainActivity.isForeground) return;
+            String dedupKey = "call:" + (!callId.isEmpty() ? callId : String.valueOf(tsMs));
+            TextifyNativePlugin.showNativeNotification(
+                this,
+                title.isEmpty() ? "Incoming call" : title,
+                body.isEmpty() ? "Someone is calling you…" : body,
+                "",
+                true,
+                sound,
+                vibrate,
+                dedupKey
+            );
+            return;
+        }
+
+        // Message push: ALWAYS enqueue WorkManager delivered receipt (works while closed & in Doze!)
+        if (!chatId.isEmpty() && !msgId.isEmpty()) {
+            enqueueDeliveredReceipt(chatId, msgId);
+        }
+
+        // Suppress OS alert ONLY when user is actively viewing this exact conversation in foreground
+        if (MainActivity.isForeground && !chatId.isEmpty() && chatId.equals(MainActivity.activeChatId)) {
+            return;
+        }
+
+        String dedupKey = !msgId.isEmpty() ? msgId : (chatId + "|" + tsMs);
+        TextifyNativePlugin.showNativeNotification(
+            this,
+            title.isEmpty() ? "Textify" : title,
+            body.isEmpty() ? "New message" : body,
+            chatId,
+            false,
+            sound,
+            vibrate,
+            dedupKey
+        );
+    }
+
+    private void enqueueDeliveredReceipt(String chatId, String msgId) {
+        try {
+            Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+            Data data = new Data.Builder()
+                .putString(DeliveredReceiptWorker.KEY_CHAT_ID, chatId)
+                .putString(DeliveredReceiptWorker.KEY_MSG_ID, msgId)
+                .build();
+            OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(DeliveredReceiptWorker.class)
+                .setConstraints(constraints)
+                .setInputData(data)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+                .build();
+            WorkManager.getInstance(this).enqueueUniqueWork(
+                "deliver_" + msgId,
+                ExistingWorkPolicy.KEEP,
+                req
+            );
+        } catch (Exception ignored) {
+            // Next foreground open will also mark delivered/read cleanly
+        }
+    }
+
+    private Set<String> loadBlockedIds(SharedPreferences prefs) {
+        Set<String> set = new HashSet<>();
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("blockedIds", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                String v = arr.optString(i, "");
+                if (!v.isEmpty()) set.add(v);
+            }
+        } catch (Exception ignored) {}
+        return set;
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static long parseLong(String s) {
+        if (s == null || s.isEmpty()) return 0L;
+        try {
+            return Long.parseLong(s);
+        } catch (Exception ignored) {
+            return 0L;
         }
     }
 }
 """
 )
 
-# 6. Official Capacitor Plugin registered BEFORE super.onCreate() — zero load race!
+# 7. Official Capacitor Plugin registered BEFORE super.onCreate() — FCM token, prefs, dedup & screen share
 plugin_java = Path("android/app/src/main/java/com/textify/app/TextifyNativePlugin.java")
 plugin_java.write_text(
     """package com.textify.app;
@@ -1097,7 +967,6 @@ import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
-import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -1106,27 +975,48 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.firebase.messaging.FirebaseMessaging;
+import java.util.UUID;
 import org.json.JSONArray;
 
 @CapacitorPlugin(name = "TextifyNative")
 public class TextifyNativePlugin extends Plugin {
+    static final String PREFS = "textify_fcm";
     static final int NOTIF_REQUEST_CODE = 2002;
     static final String EXTRA_CHAT_ID = "openChatId";
     private static final Object DEDUP_LOCK = new Object();
     private static final int MAX_DEDUP_KEYS = 60;
     private static volatile TextifyNativePlugin instance;
-    private int notifCounter = 100;
 
     @Override
     public void load() {
         super.load();
         instance = this;
+    }
+
+    static synchronized String getOrCreateDeviceId(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String existing = prefs.getString("deviceId", "");
+        if (existing != null && !existing.isEmpty()) return existing;
+        String generated = "and_" + UUID.randomUUID().toString().replace("-", "");
+        prefs.edit().putString("deviceId", generated).apply();
+        return generated;
+    }
+
+    static void emitFcmToken(String token, String deviceId) {
+        TextifyNativePlugin inst = instance;
+        if (inst == null || token == null || token.isEmpty()) return;
+        JSObject ret = new JSObject();
+        ret.put("token", token);
+        ret.put("deviceId", deviceId);
+        inst.notifyListeners("fcmToken", ret);
     }
 
     static void emitScreenShareFrame(String dataUrl) {
@@ -1214,7 +1104,7 @@ public class TextifyNativePlugin extends Plugin {
 
     private static boolean shouldPostNotification(Context ctx, String dedupKey, String fallbackFingerprint) {
         synchronized (DEDUP_LOCK) {
-            SharedPreferences prefs = ctx.getSharedPreferences(TextifyKeepAliveService.PREFS, Context.MODE_PRIVATE);
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             String key = dedupKey == null ? "" : dedupKey.trim();
             if (!key.isEmpty()) {
                 try {
@@ -1337,6 +1227,101 @@ public class TextifyNativePlugin extends Plugin {
         } catch (Exception ignored) {
             return "notify_failed";
         }
+    }
+
+    @PluginMethod
+    public void getFcmToken(PluginCall call) {
+        String deviceId = getOrCreateDeviceId(getContext());
+        try {
+            FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                if (!task.isSuccessful() || task.getResult() == null || task.getResult().isEmpty()) {
+                    call.reject("FCM token unavailable (verify google-services.json and Play Services).");
+                    return;
+                }
+                String token = task.getResult();
+                getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("fcmToken", token)
+                    .apply();
+                JSObject ret = new JSObject();
+                ret.put("token", token);
+                ret.put("deviceId", deviceId);
+                call.resolve(ret);
+            });
+        } catch (Exception ex) {
+            call.reject(ex.getMessage() != null ? ex.getMessage() : "FCM initialization failed.");
+        }
+    }
+
+    @PluginMethod
+    public void setActiveChatId(PluginCall call) {
+        String chatId = call.getString("chatId", "");
+        MainActivity.activeChatId = chatId == null ? "" : chatId;
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void syncPushPrefs(PluginCall call) {
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String prevUid = prefs.getString("uid", "");
+            String nextUid = call.getString("uid", "");
+            String providedDeviceId = call.getString("deviceId", "");
+            String deviceId = (providedDeviceId != null && !providedDeviceId.isEmpty())
+                ? providedDeviceId
+                : getOrCreateDeviceId(getContext());
+
+            JSONArray blockedArr = new JSONArray();
+            JSArray rawBlocked = call.getArray("blockedIds");
+            if (rawBlocked != null) {
+                for (int i = 0; i < rawBlocked.length(); i++) {
+                    String item = rawBlocked.optString(i, "");
+                    if (!item.isEmpty()) blockedArr.put(item);
+                }
+            }
+
+            SharedPreferences.Editor ed = prefs.edit()
+                .putString("uid", nextUid == null ? "" : nextUid)
+                .putString("deviceId", deviceId)
+                .putString("idToken", call.getString("idToken", ""))
+                .putString("refreshToken", call.getString("refreshToken", ""))
+                .putLong("tokenExpiryMs", call.getDouble("tokenExpiryMs", 0.0).longValue())
+                .putString("apiKey", call.getString("apiKey", ""))
+                .putString("projectId", call.getString("projectId", ""))
+                .putBoolean("sound", !Boolean.FALSE.equals(call.getBoolean("sound", true)))
+                .putBoolean("vibrate", !Boolean.FALSE.equals(call.getBoolean("vibrate", true)))
+                .putBoolean("callAlerts", !Boolean.FALSE.equals(call.getBoolean("callAlerts", true)))
+                .putString("blockedIds", blockedArr.toString());
+
+            if (nextUid != null && !nextUid.equals(prevUid)) {
+                ed.remove("notified_keys").remove("last_fp").remove("last_fp_ms");
+            }
+            ed.apply();
+        } catch (Exception ignored) {}
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void clearPushPrefs(PluginCall call) {
+        try {
+            SharedPreferences prefs = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String deviceId = prefs.getString("deviceId", "");
+            prefs.edit()
+                .remove("uid")
+                .remove("idToken")
+                .remove("refreshToken")
+                .remove("tokenExpiryMs")
+                .remove("blockedIds")
+                .remove("fcmToken")
+                .remove("notified_keys")
+                .remove("last_fp")
+                .remove("last_fp_ms")
+                .putString("deviceId", deviceId == null ? "" : deviceId)
+                .apply();
+            MainActivity.activeChatId = "";
+            FirebaseMessaging.getInstance().deleteToken();
+        } catch (Exception ignored) {}
+        call.resolve();
     }
 
     @PluginMethod
@@ -1484,122 +1469,6 @@ public class TextifyNativePlugin extends Plugin {
     }
 
     @PluginMethod
-    public void setKeepAliveEnabled(PluginCall call) {
-        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
-        try {
-            Intent svc = new Intent(getContext(), TextifyKeepAliveService.class);
-            if (enabled) {
-                svc.setAction(TextifyKeepAliveService.ACTION_START);
-                ContextCompat.startForegroundService(getContext(), svc);
-            } else {
-                svc.setAction(TextifyKeepAliveService.ACTION_STOP);
-                getContext().startService(svc);
-            }
-        } catch (Exception ignored) {}
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void isIgnoringBatteryOptimizations(PluginCall call) {
-        boolean ignoring = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
-            ignoring = pm == null || pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
-        }
-        JSObject ret = new JSObject();
-        ret.put("ignoring", ignoring);
-        call.resolve(ret);
-    }
-
-    @PluginMethod
-    public void requestIgnoreBatteryOptimizations(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try {
-                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                    i.setData(Uri.parse("package:" + getContext().getPackageName()));
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    getContext().startActivity(i);
-                } catch (Exception ex) {
-                    try {
-                        Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        getContext().startActivity(fallback);
-                    } catch (Exception ignored) {}
-                }
-            }
-            call.resolve();
-        });
-    }
-
-    @PluginMethod
-    public void syncBackgroundSession(PluginCall call) {
-        try {
-            android.content.SharedPreferences prefs =
-                getContext().getSharedPreferences(TextifyKeepAliveService.PREFS, Context.MODE_PRIVATE);
-            String prevUid = prefs.getString("uid", "");
-            String nextUid = call.getString("uid", "");
-            boolean enabled = !Boolean.FALSE.equals(call.getBoolean("enabled", true));
-            org.json.JSONArray blockedArr = new org.json.JSONArray();
-            com.getcapacitor.JSArray rawBlocked = call.getArray("blockedIds");
-            if (rawBlocked != null) {
-                for (int i = 0; i < rawBlocked.length(); i++) {
-                    String item = rawBlocked.optString(i, "");
-                    if (!item.isEmpty()) blockedArr.put(item);
-                }
-            }
-            android.content.SharedPreferences.Editor ed = prefs.edit()
-                .putBoolean("enabled", enabled)
-                .putString("uid", nextUid)
-                .putString("idToken", call.getString("idToken", ""))
-                .putString("refreshToken", call.getString("refreshToken", ""))
-                .putLong("tokenExpiryMs", call.getDouble("tokenExpiryMs", 0.0).longValue())
-                .putString("apiKey", call.getString("apiKey", ""))
-                .putString("projectId", call.getString("projectId", ""))
-                .putBoolean("sound", !Boolean.FALSE.equals(call.getBoolean("sound", true)))
-                .putBoolean("vibrate", !Boolean.FALSE.equals(call.getBoolean("vibrate", true)))
-                .putBoolean("callAlerts", !Boolean.FALSE.equals(call.getBoolean("callAlerts", true)))
-                .putString("blockedIds", blockedArr.toString());
-
-            // Seed timestamps on first login/account switch so old history never spams notifications
-            if (!nextUid.equals(prevUid) || prefs.getLong("lastMsgAt", 0L) == 0L) {
-                long now = System.currentTimeMillis();
-                ed.putLong("lastMsgAt", now);
-                ed.putLong("lastCallAt", now);
-                if (!nextUid.equals(prevUid)) {
-                    ed.remove("notified_keys").remove("last_fp").remove("last_fp_ms");
-                }
-            }
-            ed.apply();
-
-            Intent svc = new Intent(getContext(), TextifyKeepAliveService.class);
-            if (enabled && nextUid != null && !nextUid.isEmpty()) {
-                svc.setAction(TextifyKeepAliveService.ACTION_START);
-                ContextCompat.startForegroundService(getContext(), svc);
-            } else {
-                svc.setAction(TextifyKeepAliveService.ACTION_STOP);
-                getContext().startService(svc);
-            }
-        } catch (Exception ignored) {}
-        call.resolve();
-    }
-
-    @PluginMethod
-    public void clearBackgroundSession(PluginCall call) {
-        try {
-            getContext()
-                .getSharedPreferences(TextifyKeepAliveService.PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .clear()
-                .apply();
-            Intent svc = new Intent(getContext(), TextifyKeepAliveService.class);
-            svc.setAction(TextifyKeepAliveService.ACTION_STOP);
-            getContext().startService(svc);
-        } catch (Exception ignored) {}
-        call.resolve();
-    }
-
-    @PluginMethod
     public void canUseFullScreenIntent(PluginCall call) {
         boolean allowed = true;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1658,7 +1527,7 @@ public class TextifyNativePlugin extends Plugin {
 """
 )
 
-# 7. MainActivity: register TextifyNativePlugin BEFORE super.onCreate(), dispatch textify-resume, keep light bars
+# 8. MainActivity: track isForeground + activeChatId for exact FCM notification suppression
 main_java = Path("android/app/src/main/java/com/textify/app/MainActivity.java")
 main_java.write_text(
     """package com.textify.app;
@@ -1684,6 +1553,7 @@ import org.json.JSONObject;
 public class MainActivity extends BridgeActivity {
     private static final int PERM_REQUEST_CODE = 2001;
     static volatile String pendingChatId = "";
+    static volatile String activeChatId = "";
     static volatile boolean notifPromptedOnce = false;
     static volatile boolean isForeground = false;
     private OnBackPressedCallback backCallback;
@@ -1771,12 +1641,14 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         isForeground = false;
+        activeChatId = "";
         super.onPause();
     }
 
     @Override
     public void onDestroy() {
         isForeground = false;
+        activeChatId = "";
         super.onDestroy();
     }
 
@@ -1808,4 +1680,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured Android v1.0.9: shared native notification dedup cache, background sync service, BootReceiver, full-screen call alerts, ScreenShareService, TextifyNativePlugin, MainActivity, Manifest.")
+print("Configured Android v1.1.0: Firebase Messaging (FCM HTTP v1), DeliveredReceiptWorker (WorkManager), TextifyNativePlugin (no persistent keep-alive service!), colors.xml, ScreenShareService, MainActivity, Manifest.")

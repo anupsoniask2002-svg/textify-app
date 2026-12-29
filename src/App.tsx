@@ -19,6 +19,7 @@ import {
   markChatDelivered,
   markChatRead,
   openOrCreateDirectChat,
+  registerUserDeviceToken,
   reloadAndCheckVerified,
   removeFriendAndChat,
   resendVerificationEmail,
@@ -35,22 +36,28 @@ import {
   subscribeIncomingCalls,
   subscribeMessages,
   subscribeUserPresence,
+  unregisterUserDeviceToken,
   updateCallStatus,
   updateRemoteBlockedIds,
   updateRemoteUserProfile,
+  updateUserDeviceCallAlerts,
   type LiveCallController,
 } from './services/firebaseService';
 import { loadLocalState, saveLocalState } from './services/storage';
 import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUtils';
 import {
-  clearBackgroundSession,
+  clearNativePushPrefs,
   consumePendingNotificationChatId,
+  getNativeFcmToken,
+  isNativeAndroid,
+  listenFcmTokenRefresh,
   requestSystemNotificationPermission,
-  setNativeKeepAlive,
+  setNativeActiveChatId,
   showSystemNotification,
-  syncBackgroundSession,
+  syncNativePushPrefs,
   syncNativeStatusBar,
 } from './services/notifications';
+import { clearPushQueue, flushPushQueue, isPushRelayConfigured } from './services/pushRelay';
 import type {
   ActiveCallSession,
   AppSettings,
@@ -95,6 +102,8 @@ export const App: React.FC = () => {
   const [homeTab, setHomeTab] = useState<HomeTab>('chats');
 
   const [chats, setChats] = useState<ChatThread[]>([]);
+  const [chatsLoaded, setChatsLoaded] = useState(false);
+  const [fcmRegistered, setFcmRegistered] = useState(false);
   const [activeMessages, setActiveMessages] = useState<ChatMessage[]>([]);
   const [peerPresence, setPeerPresence] = useState<{
     online: boolean;
@@ -129,6 +138,8 @@ export const App: React.FC = () => {
   const blockedIdsRef = useRef<string[]>(blockedIds);
   const settingsRef = useRef<AppSettings>(settings);
   const activeCallRef = useRef<ActiveCallSession | null>(activeCall);
+  const fcmInfoRef = useRef<{ token: string; deviceId: string } | null>(null);
+  const nativeFcmActiveRef = useRef<boolean>(false);
   const chatsInitializedRef = useRef(false);
   const seenChatTimesRef = useRef<Map<string, number>>(new Map());
   const seenChatTextsRef = useRef<Map<string, string>>(new Map());
@@ -137,6 +148,7 @@ export const App: React.FC = () => {
   blockedIdsRef.current = blockedIds;
   settingsRef.current = settings;
   activeCallRef.current = activeCall;
+  nativeFcmActiveRef.current = isNativeAndroid() && isPushRelayConfigured && fcmRegistered;
 
   const showToast = useCallback((msg: string) => setToast(msg), []);
 
@@ -254,6 +266,9 @@ export const App: React.FC = () => {
         setProfile(null);
         setEmailVerified(false);
         setChats([]);
+        setChatsLoaded(false);
+        setFcmRegistered(false);
+        fcmInfoRef.current = null;
         setCalls([]);
         setActiveMessages([]);
         setIncomingCall(null);
@@ -292,6 +307,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!profile || !emailVerified) return;
     chatsInitializedRef.current = false;
+    setChatsLoaded(false);
     seenChatTimesRef.current.clear();
     seenChatTextsRef.current.clear();
     seenChatMsgIdsRef.current.clear();
@@ -301,6 +317,7 @@ export const App: React.FC = () => {
       profile.uid,
       (list) => {
         setChats(list);
+        setChatsLoaded(true);
 
         if (!chatsInitializedRef.current) {
           // Seed initial timestamps/texts/IDs so opening the app never replays old alerts
@@ -364,15 +381,17 @@ export const App: React.FC = () => {
                 avatar: c.avatar,
               });
             }
-            void showSystemNotification({
-              title: c.name,
-              body: lastText,
-              chatId: c.id,
-              dedupKey,
-              isCall: false,
-              sound: cur.messageSounds,
-              vibrate: cur.vibration,
-            });
+            if (!nativeFcmActiveRef.current) {
+              void showSystemNotification({
+                title: c.name,
+                body: lastText,
+                chatId: c.id,
+                dedupKey,
+                isCall: false,
+                sound: cur.messageSounds,
+                vibrate: cur.vibration,
+              });
+            }
           }
 
           if (!c.lastMessagePending) {
@@ -403,14 +422,16 @@ export const App: React.FC = () => {
           playMessageChime(cur.messageSounds);
           triggerHaptic(cur.vibration, [180, 100, 180]);
           setIncomingCall(inc);
-          void showSystemNotification({
-            title: `Incoming ${inc.type} call`,
-            body: `${inc.callerName} is calling you…`,
-            dedupKey: `call:${inc.callId}`,
-            isCall: true,
-            sound: cur.messageSounds,
-            vibrate: cur.vibration,
-          });
+          if (!nativeFcmActiveRef.current) {
+            void showSystemNotification({
+              title: `Incoming ${inc.type} call`,
+              body: `${inc.callerName} is calling you…`,
+              dedupKey: `call:${inc.callId}`,
+              isCall: true,
+              sound: cur.messageSounds,
+              vibrate: cur.vibration,
+            });
+          }
         }
       },
       (err) => showToast(`Call sync error: ${err.message}`)
@@ -425,6 +446,9 @@ export const App: React.FC = () => {
   // Subscribe to active chat messages & mark read + play chime on new incoming message
   const activeChatId = route.name === 'chat' ? route.chatId : '';
   activeChatIdRef.current = activeChatId;
+  useEffect(() => {
+    void setNativeActiveChatId(activeChatId);
+  }, [activeChatId]);
   useEffect(() => {
     if (!activeChatId || !profile || !emailVerified) {
       setActiveMessages([]);
@@ -507,26 +531,69 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [activeCall?.phase, activeCall?.callId]);
 
-  // Keep-alive foreground service + native Auth session sync so closed-app Android background sync works
+  // Register FCM token + listen for rotations (owner-only users/{uid}/devices/{deviceId})
   useEffect(() => {
-    const keepOn = Boolean(profile && emailVerified && (settings.backgroundService ?? true));
-    void setNativeKeepAlive(keepOn);
-  }, [profile?.uid, emailVerified, settings.backgroundService]);
+    if (!profile || !emailVerified || !isNativeAndroid()) return;
+    let cancelled = false;
+    let removeRefresh: (() => void) | null = null;
 
+    const register = async (token: string, deviceId: string) => {
+      if (cancelled || !token || !deviceId) return;
+      fcmInfoRef.current = { token, deviceId };
+      try {
+        await registerUserDeviceToken(
+          profile.uid,
+          deviceId,
+          token,
+          settingsRef.current.callAlerts
+        );
+        if (!cancelled) setFcmRegistered(true);
+      } catch {
+        // Non-fatal; retry happens on next token refresh or launch
+      }
+    };
+
+    void getNativeFcmToken().then((info) => {
+      if (info && !cancelled) void register(info.token, info.deviceId);
+    });
+    void listenFcmTokenRefresh((info) => {
+      void register(info.token, info.deviceId);
+    }).then((unsub) => {
+      if (cancelled) unsub();
+      else removeRefresh = unsub;
+    });
+
+    return () => {
+      cancelled = true;
+      removeRefresh?.();
+    };
+  }, [profile?.uid, emailVerified]);
+
+  // Keep callAlerts toggle mirrored in Firestore device doc for server-side filtering
+  useEffect(() => {
+    if (!profile || !emailVerified || !fcmInfoRef.current?.deviceId) return;
+    void updateUserDeviceCallAlerts(
+      profile.uid,
+      fcmInfoRef.current.deviceId,
+      settings.callAlerts
+    );
+  }, [profile?.uid, emailVerified, settings.callAlerts]);
+
+  // Sync lightweight native prefs for TextifyMessagingService & DeliveredReceiptWorker (zero keep-alive service!)
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     const syncToken = async (user: typeof auth.currentUser) => {
       if (!user || !user.emailVerified) {
-        await clearBackgroundSession();
+        await clearNativePushPrefs();
         return;
       }
       try {
         const res = await user.getIdTokenResult();
         const expiryMs = Date.parse(res.expirationTime) || Date.now() + 3600_000;
         const cur = settingsRef.current;
-        await syncBackgroundSession({
-          enabled: cur.backgroundService ?? true,
+        await syncNativePushPrefs({
           uid: user.uid,
+          deviceId: fcmInfoRef.current?.deviceId || '',
           idToken: res.token,
           refreshToken: user.refreshToken || '',
           tokenExpiryMs: expiryMs,
@@ -553,9 +620,9 @@ export const App: React.FC = () => {
     void user
       .getIdTokenResult()
       .then((res) =>
-        syncBackgroundSession({
-          enabled: settings.backgroundService ?? true,
+        syncNativePushPrefs({
           uid: user.uid,
+          deviceId: fcmInfoRef.current?.deviceId || '',
           idToken: res.token,
           refreshToken: user.refreshToken || '',
           tokenExpiryMs: Date.parse(res.expirationTime) || Date.now() + 3600_000,
@@ -571,15 +638,24 @@ export const App: React.FC = () => {
   }, [
     profile?.uid,
     emailVerified,
-    settings.backgroundService,
+    fcmRegistered,
     settings.messageSounds,
     settings.vibration,
     settings.callAlerts,
     blockedIds,
   ]);
 
-  // Reconnect Firestore WebChannel immediately after Android background resume (fixes stalled calls/msgs!)
+  // Flush persistent offline push retry queue & reconnect Firestore WebChannel on resume/online
   useEffect(() => {
+    if (profile && emailVerified) {
+      void flushPushQueue();
+    }
+    const onOnline = () => {
+      if (profile && emailVerified) {
+        void reconnectFirestore();
+        void flushPushQueue();
+      }
+    };
     const onHidden = () => {
       if (document.hidden) {
         lastHiddenAtRef.current = Date.now();
@@ -590,6 +666,8 @@ export const App: React.FC = () => {
         }
         if (profile && emailVerified) {
           void setUserPresence(profile.uid, true).catch(() => {});
+          void flushPushQueue();
+          void setNativeActiveChatId(activeChatIdRef.current);
         }
       }
     };
@@ -600,14 +678,18 @@ export const App: React.FC = () => {
       }
       if (profile && emailVerified) {
         void setUserPresence(profile.uid, true).catch(() => {});
+        void flushPushQueue();
+        void setNativeActiveChatId(activeChatIdRef.current);
         void consumePendingNotificationChatId().then((pending) => {
           if (pending) window.__textifyOpenChat?.(pending);
         });
       }
     };
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onHidden);
     window.addEventListener('textify-resume', onNativeResume);
     return () => {
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onHidden);
       window.removeEventListener('textify-resume', onNativeResume);
     };
@@ -1004,6 +1086,26 @@ export const App: React.FC = () => {
           />
         )}
 
+        {route.name === 'chat' && profile && !activeChat && (
+          <div className="screen-enter flex flex-1 flex-col items-center justify-center bg-[var(--bg-app)] px-6 text-center gap-3">
+            <div className="text-[16px] font-bold text-[var(--ink-primary)]">
+              {chatsLoaded ? 'Conversation not found' : 'Opening conversation…'}
+            </div>
+            <p className="text-[13px] text-[var(--ink-secondary)]">
+              {chatsLoaded
+                ? 'This chat may have been deleted or removed.'
+                : 'Syncing messages from Textify…'}
+            </p>
+            <button
+              type="button"
+              onClick={() => setRoute({ name: 'home' })}
+              className="mt-1 rounded-full bg-[var(--bg-peach)] px-5 py-2 text-[13.5px] font-bold text-[var(--ink-brand)] pressable"
+            >
+              Back to chats
+            </button>
+          </div>
+        )}
+
         {route.name === 'chat' && activeChat && profile && (
           <ChatScreen
             myUid={profile.uid}
@@ -1175,6 +1277,8 @@ export const App: React.FC = () => {
             profile={profile}
             settings={settings}
             blockedCount={blockedIds.length}
+            fcmRegistered={fcmRegistered}
+            pushRelayConfigured={isPushRelayConfigured}
             onBack={() => setRoute({ name: 'home' })}
             onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
             onEditProfile={() => setEditProfileOpen(true)}
@@ -1195,7 +1299,13 @@ export const App: React.FC = () => {
             onResetApp={async () => {
               cleanupCallMedia();
               setActiveCall(null);
-              await clearBackgroundSession();
+              if (fcmInfoRef.current?.deviceId) {
+                await unregisterUserDeviceToken(profile.uid, fcmInfoRef.current.deviceId);
+              }
+              fcmInfoRef.current = null;
+              setFcmRegistered(false);
+              clearPushQueue();
+              await clearNativePushPrefs();
               await logoutUser(profile.uid);
               setRoute({ name: 'auth' });
               showToast('Signed out of Textify');
@@ -1203,7 +1313,13 @@ export const App: React.FC = () => {
             onDeleteAccount={async () => {
               cleanupCallMedia();
               setActiveCall(null);
-              await clearBackgroundSession();
+              if (fcmInfoRef.current?.deviceId) {
+                await unregisterUserDeviceToken(profile.uid, fcmInfoRef.current.deviceId);
+              }
+              fcmInfoRef.current = null;
+              setFcmRegistered(false);
+              clearPushQueue();
+              await clearNativePushPrefs();
               await deleteCurrentAccount(profile);
               setProfile(null);
               setEmailVerified(false);

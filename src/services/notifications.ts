@@ -1,12 +1,12 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 /**
- * Native Android + Web bridge for Textify:
- * - Notifications (8 channels respecting sound/vibrate toggles)
+ * Native Android + Web bridge for Textify v1.1.0:
+ * - FCM HTTP v1 token registration, refresh listener, active-chat suppression & push prefs
+ * - Notifications (8 channels respecting sound/vibrate toggles, shared notified_keys dedup)
  * - Direct Gmail support launcher
  * - Dynamic Light/Dark status bar icon contrast
  * - Native MediaProjection Screen Share (frames delivered to JS for WebRTC DataChannel)
- * - Background remoteMessaging Keep-Alive service & battery-optimization helper
  */
 
 interface TextifyNativePluginInterface {
@@ -26,12 +26,11 @@ interface TextifyNativePluginInterface {
   openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
   startScreenShare: () => Promise<{ started: boolean }>;
   stopScreenShare: () => Promise<void>;
-  setKeepAliveEnabled: (opts: { enabled: boolean }) => Promise<void>;
-  isIgnoringBatteryOptimizations: () => Promise<{ ignoring: boolean }>;
-  requestIgnoreBatteryOptimizations: () => Promise<void>;
-  syncBackgroundSession: (opts: {
-    enabled: boolean;
+  getFcmToken: () => Promise<{ token: string; deviceId: string }>;
+  setActiveChatId: (opts: { chatId: string }) => Promise<void>;
+  syncPushPrefs: (opts: {
     uid: string;
+    deviceId: string;
     idToken: string;
     refreshToken: string;
     tokenExpiryMs: number;
@@ -42,7 +41,7 @@ interface TextifyNativePluginInterface {
     callAlerts: boolean;
     blockedIds: string[];
   }) => Promise<void>;
-  clearBackgroundSession: () => Promise<void>;
+  clearPushPrefs: () => Promise<void>;
   canUseFullScreenIntent: () => Promise<{ allowed: boolean }>;
   requestFullScreenIntentPermission: () => Promise<void>;
   addListener(
@@ -52,6 +51,10 @@ interface TextifyNativePluginInterface {
   addListener(
     eventName: 'screenStopped',
     cb: () => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'fcmToken',
+    cb: (ev: { token: string; deviceId: string }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -162,41 +165,50 @@ export async function syncNativeStatusBar(dark: boolean): Promise<void> {
   }
 }
 
-export async function setNativeKeepAlive(enabled: boolean): Promise<void> {
+export async function getNativeFcmToken(): Promise<{ token: string; deviceId: string } | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    const res = await TextifyNative.getFcmToken();
+    if (res?.token && res?.deviceId) {
+      return { token: res.token, deviceId: res.deviceId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listenFcmTokenRefresh(
+  cb: (info: { token: string; deviceId: string }) => void
+): Promise<() => void> {
+  if (!isNativeAndroid()) return () => {};
+  try {
+    const handle = await TextifyNative.addListener('fcmToken', (ev) => {
+      if (ev?.token && ev?.deviceId) {
+        cb({ token: ev.token, deviceId: ev.deviceId });
+      }
+    });
+    return () => {
+      void handle.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export async function setNativeActiveChatId(chatId: string): Promise<void> {
   try {
     if (isNativeAndroid()) {
-      await TextifyNative.setKeepAliveEnabled({ enabled });
+      await TextifyNative.setActiveChatId({ chatId: chatId || '' });
     }
   } catch {
     // Ignore
   }
 }
 
-export async function isBatteryUnrestricted(): Promise<boolean> {
-  try {
-    if (isNativeAndroid()) {
-      const res = await TextifyNative.isIgnoringBatteryOptimizations();
-      return Boolean(res?.ignoring);
-    }
-  } catch {
-    // Ignore
-  }
-  return true;
-}
-
-export async function requestBatteryUnrestricted(): Promise<void> {
-  try {
-    if (isNativeAndroid()) {
-      await TextifyNative.requestIgnoreBatteryOptimizations();
-    }
-  } catch {
-    // Ignore
-  }
-}
-
-export async function syncBackgroundSession(params: {
-  enabled: boolean;
+export async function syncNativePushPrefs(params: {
   uid: string;
+  deviceId: string;
   idToken: string;
   refreshToken: string;
   tokenExpiryMs: number;
@@ -209,17 +221,17 @@ export async function syncBackgroundSession(params: {
 }): Promise<void> {
   try {
     if (isNativeAndroid()) {
-      await TextifyNative.syncBackgroundSession(params);
+      await TextifyNative.syncPushPrefs(params);
     }
   } catch {
     // Ignore
   }
 }
 
-export async function clearBackgroundSession(): Promise<void> {
+export async function clearNativePushPrefs(): Promise<void> {
   try {
     if (isNativeAndroid()) {
-      await TextifyNative.clearBackgroundSession();
+      await TextifyNative.clearPushPrefs();
     }
   } catch {
     // Ignore

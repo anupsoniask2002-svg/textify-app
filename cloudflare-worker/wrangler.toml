@@ -1,0 +1,8 @@
+name = "textify-fcm-relay"
+main = "fcm-relay.js"
+compatibility_date = "2026-12-01"
+
+# Set secrets before deploying (NEVER commit private keys to git):
+#   npx wrangler secret put FIREBASE_PROJECT_ID
+#   npx wrangler secret put FIREBASE_CLIENT_EMAIL
+#   npx wrangler secret put FIREBASE_PRIVATE_KEY
