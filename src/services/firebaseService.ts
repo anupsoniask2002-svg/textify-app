@@ -591,6 +591,8 @@ export function subscribeChats(
         const peerUid = participants.find((p) => p !== myUid) ?? myUid;
         const peer = profiles[peerUid];
         const unreadMap = (data.unread as Record<string, number>) ?? {};
+        const typingMap = (data.typing as Record<string, number>) ?? {};
+        const peerTypingAt = data.isGroup ? 0 : Number(typingMap[peerUid] ?? 0);
         const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
         const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
         const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
@@ -614,6 +616,7 @@ export function subscribeChats(
           lastMessageSenderId: (data.lastMessageSenderId as string) || '',
           lastMessageStatus,
           lastMessageAt: lastMs,
+          peerTypingAt,
           messages: [],
         };
       });
@@ -667,11 +670,22 @@ async function bumpChatMeta(
     lastMessageSenderId: senderUid,
     lastMessageStatus: 'sent',
     lastMessageAt: serverTimestamp(),
+    [`typing.${senderUid}`]: 0,
   };
   if (peerUid && peerUid !== senderUid) {
     updates[`unread.${peerUid}`] = increment(1);
   }
   await updateDoc(doc(db, 'chats', chatId), updates);
+}
+
+export async function setChatTyping(
+  chatId: string,
+  uid: string,
+  isTyping: boolean
+): Promise<void> {
+  await updateDoc(doc(db, 'chats', chatId), {
+    [`typing.${uid}`]: isTyping ? Date.now() : 0,
+  }).catch(() => {});
 }
 
 export async function sendTextMessage(
@@ -1104,32 +1118,45 @@ export async function updateCallStatus(
 
 export function subscribeIncomingCalls(
   myUid: string,
-  onIncoming: (call: IncomingCallDoc | null) => void
+  onIncoming: (call: IncomingCallDoc | null) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(
-    collection(db, 'calls'),
-    where('calleeId', '==', myUid),
-    where('status', '==', 'ringing')
+  // MUST filter by `participants` array-contains so Firestore security rules allow the list query!
+  // Filtering calleeId/status/freshness client-side avoids composite indexes and ignores stale calls.
+  const q = query(collection(db, 'calls'), where('participants', 'array-contains', myUid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const ringing = snap.docs
+        .map((d) => ({ id: d.id, data: d.data(), ms: toMillis(d.data().createdAt) }))
+        .filter(
+          (x) =>
+            x.data.calleeId === myUid &&
+            x.data.status === 'ringing' &&
+            now - x.ms < 90_000
+        )
+        .sort((a, b) => b.ms - a.ms);
+
+      if (ringing.length === 0) {
+        onIncoming(null);
+        return;
+      }
+      const { id, data } = ringing[0];
+      onIncoming({
+        callId: id,
+        callerId: data.callerId as string,
+        callerName: (data.callerName as string) || 'Friend',
+        callerHandle: (data.callerHandle as string) || '@friend',
+        callerAvatar: (data.callerAvatar as string) || '',
+        calleeId: data.calleeId as string,
+        type: (data.type as CallType) || 'voice',
+        status: (data.status as string) || 'ringing',
+        offer: data.offer as RTCSessionDescriptionInit | undefined,
+      });
+    },
+    (err) => onError?.(err)
   );
-  return onSnapshot(q, (snap) => {
-    if (snap.empty) {
-      onIncoming(null);
-      return;
-    }
-    const d = snap.docs[0];
-    const data = d.data();
-    onIncoming({
-      callId: d.id,
-      callerId: data.callerId as string,
-      callerName: (data.callerName as string) || 'Friend',
-      callerHandle: (data.callerHandle as string) || '@friend',
-      callerAvatar: (data.callerAvatar as string) || '',
-      calleeId: data.calleeId as string,
-      type: (data.type as CallType) || 'voice',
-      status: (data.status as string) || 'ringing',
-      offer: data.offer as RTCSessionDescriptionInit | undefined,
-    });
-  });
 }
 
 export function subscribeCallHistory(
