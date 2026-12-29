@@ -1,31 +1,44 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
 /**
- * Native Android + Web notification helper for Textify.
- * Uses window.TextifyNative (injected in MainActivity.java on Android) with zero npm deps,
- * and falls back gracefully to the Web Notification API in browsers.
+ * Native Android + Web notification & Gmail helper for Textify.
+ * Uses the registered Capacitor plugin `TextifyNative` on Android (guaranteed ready before frame #1!)
+ * and falls back gracefully to the Web Notification API and mailto: in browsers.
  */
 
-interface TextifyNativeBridge {
-  showNotification: (title: string, body: string, chatId: string, isCall: boolean) => void;
-  isNotificationsEnabled: () => boolean;
-  requestNotifications: () => void;
-  consumePendingChatId: () => string;
+interface TextifyNativePluginInterface {
+  isNotificationsEnabled: () => Promise<{ enabled: boolean }>;
+  requestNotifications: () => Promise<{ enabled?: boolean; requested?: boolean; openedSettings?: boolean }>;
+  showNotification: (opts: {
+    title: string;
+    body: string;
+    chatId?: string;
+    isCall?: boolean;
+    sound?: boolean;
+    vibrate?: boolean;
+  }) => Promise<{ shown: boolean; reason?: string }>;
+  consumePendingChatId: () => Promise<{ chatId: string }>;
+  openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
 }
+
+const TextifyNative = registerPlugin<TextifyNativePluginInterface>('TextifyNative');
 
 declare global {
   interface Window {
-    TextifyNative?: TextifyNativeBridge;
     __textifyOpenChat?: (chatId: string) => void;
+    __textifyResume?: () => void;
   }
 }
 
 export function isNativeAndroid(): boolean {
-  return Boolean(window.TextifyNative);
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 }
 
-export function isSystemNotificationsEnabled(): boolean {
+export async function isSystemNotificationsEnabled(): Promise<boolean> {
   try {
-    if (window.TextifyNative) {
-      return Boolean(window.TextifyNative.isNotificationsEnabled());
+    if (isNativeAndroid()) {
+      const res = await TextifyNative.isNotificationsEnabled();
+      return Boolean(res?.enabled);
     }
     if (typeof Notification !== 'undefined') {
       return Notification.permission === 'granted';
@@ -36,41 +49,45 @@ export function isSystemNotificationsEnabled(): boolean {
   return false;
 }
 
-export function requestSystemNotificationPermission(): void {
+export async function requestSystemNotificationPermission(): Promise<void> {
   try {
-    if (window.TextifyNative) {
-      window.TextifyNative.requestNotifications();
+    if (isNativeAndroid()) {
+      await TextifyNative.requestNotifications();
       return;
     }
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      void Notification.requestPermission().catch(() => {});
+      await Notification.requestPermission().catch(() => {});
     }
   } catch {
     // Ignore
   }
 }
 
-export function showSystemNotification(params: {
+export async function showSystemNotification(params: {
   title: string;
   body: string;
   chatId?: string;
   isCall?: boolean;
-}): void {
+  sound?: boolean;
+  vibrate?: boolean;
+}): Promise<{ shown: boolean; reason?: string }> {
   try {
-    if (window.TextifyNative) {
-      window.TextifyNative.showNotification(
-        params.title,
-        params.body,
-        params.chatId || '',
-        Boolean(params.isCall)
-      );
-      return;
+    if (isNativeAndroid()) {
+      return await TextifyNative.showNotification({
+        title: params.title,
+        body: params.body,
+        chatId: params.chatId || '',
+        isCall: Boolean(params.isCall),
+        sound: params.sound ?? true,
+        vibrate: params.vibrate ?? true,
+      });
     }
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       const n = new Notification(params.title, {
         body: params.body,
         icon: '/textify-logo-512.png',
         tag: params.chatId || (params.isCall ? 'textify-call' : 'textify-msg'),
+        silent: params.sound === false,
       });
       if (params.chatId) {
         n.onclick = () => {
@@ -79,19 +96,42 @@ export function showSystemNotification(params: {
           n.close();
         };
       }
+      return { shown: true };
     }
-  } catch {
-    // Non-fatal
+    return { shown: false, reason: 'permission_denied' };
+  } catch (err) {
+    return { shown: false, reason: err instanceof Error ? err.message : 'failed' };
   }
 }
 
-export function consumePendingNotificationChatId(): string {
+export async function consumePendingNotificationChatId(): Promise<string> {
   try {
-    if (window.TextifyNative) {
-      return window.TextifyNative.consumePendingChatId() || '';
+    if (isNativeAndroid()) {
+      const res = await TextifyNative.consumePendingChatId();
+      return res?.chatId || '';
     }
   } catch {
     // Ignore
   }
   return '';
+}
+
+export const SUPPORT_EMAIL = 'anupsoni.in@gmail.com';
+
+export async function openSupportEmail(subject = 'Textify App Support', body = ''): Promise<boolean> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.openEmail({ to: SUPPORT_EMAIL, subject, body });
+      return true;
+    }
+  } catch {
+    // Fall through to mailto: link
+  }
+  try {
+    const url = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    window.location.href = url;
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -68,6 +68,7 @@ export interface ChatThread {
   lastMessageSenderId?: string;
   lastMessageStatus?: MessageStatus;
   lastMessageAt?: number;
+  peerTypingAt?: number;
   peerDeleted?: boolean;
   messages: ChatMessage[];
 }
