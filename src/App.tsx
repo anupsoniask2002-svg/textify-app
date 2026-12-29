@@ -621,6 +621,32 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleToggleScreenShare = async () => {
+    const ctrl = callCtrlRef.current;
+    if (!ctrl || !activeCall) return;
+    if (activeCall.screenSharing) {
+      await ctrl.stopScreenShare();
+      setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
+      showToast('Screen sharing stopped');
+      return;
+    }
+    try {
+      const screenStream = await ctrl.startScreenShare();
+      const track = screenStream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          void ctrl.stopScreenShare();
+          setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
+          showToast('Screen sharing stopped');
+        };
+      }
+      setActiveCall((prev) => (prev ? { ...prev, screenSharing: true } : null));
+      showToast('Sharing your screen');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Screen share unavailable on this device');
+    }
+  };
+
   const handleOpenChat = useCallback(
     async (chatId: string) => {
       if (profile) void markChatRead(chatId, profile.uid, settingsRef.current.readReceipts);
@@ -782,6 +808,14 @@ export const App: React.FC = () => {
             onDismissWelcome={() => setWelcomeDismissed(true)}
             onOpenChat={(id) => void handleOpenChat(id)}
             onOpenFriendProfile={(id) => setFriendProfileChatId(id)}
+            onClearChat={async (chatId) => {
+              await clearRemoteChat(chatId);
+              showToast('Chat cleared');
+            }}
+            onDeleteChat={async (chat) => {
+              await removeFriendAndChat(profile.uid, chat.id, chat.peerUid);
+              showToast(`Deleted chat with ${chat.name}`);
+            }}
             onOpenCallDetails={(callId) => setRoute({ name: 'call-details', callId })}
             onStartCall={(c) => void handleStartCall(c)}
             onOpenSettings={() => setRoute({ name: 'settings' })}
@@ -996,6 +1030,7 @@ export const App: React.FC = () => {
             }
             onToggleMute={handleToggleMute}
             onToggleCamera={handleToggleCamera}
+            onToggleScreenShare={() => void handleToggleScreenShare()}
             onAddParticipant={(name) =>
               setActiveCall((prev) =>
                 prev ? { ...prev, participants: [...prev.participants, name] } : null

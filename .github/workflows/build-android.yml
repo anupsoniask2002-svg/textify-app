@@ -114,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.4 with APK & AAB
+      - name: Publish GitHub Release v1.0.5 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.4
-          name: Textify v1.0.4
-          body: "Textify v1.0.4 — Fixed incoming calls (Firestore participants rule query fix + 45s timeout), fixed Android notifications (proper Capacitor TextifyNativePlugin registered before WebView loads + ColorOS monochrome vector icon + toggle-aware channels), real-time typing... indicator in Chat & Home, and Help & Support single-click Gmail button (anupsoni.in@gmail.com)."
+          tag_name: v1.0.5
+          name: Textify v1.0.5
+          body: "Textify v1.0.5 — Replaced default Capacitor blue-X cold launch splash with warm cream Textify splash, clean unobstructed video call dock (tap video to toggle), WhatsApp-style hold-to-delete message & Home chat sheets, multi-line Enter composer, categorized Emoji keyboard + custom My Packs, Screen Share in Voice & Video calls (WebRTC renegotiation), and pro waveform VoiceMessagePlayer."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
