@@ -114,12 +114,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.7 with APK & AAB
+      - name: Publish GitHub Release v1.0.8 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.7
-          name: Textify v1.0.7
-          body: "Textify v1.0.7 — Real native Android screen sharing via MediaProjection + Foreground Service streamed peer-to-peer over WebRTC DataChannel (Voice & Video calls, zero DB load), plus major call & message delivery reliability fixes (experimentalAutoDetectLongPolling, auto-reconnect on resume, TextifyKeepAliveService remoteMessaging background service, Unrestricted battery prompt, 5-min clock-skew-safe incoming call window, non-blocking send cache, and auto-retrying Firestore listeners)."
+          tag_name: v1.0.8
+          name: Textify v1.0.8
+          body: "Textify v1.0.8 — Centered Message composer placeholder & responsive narrow-screen layout (Send/Mic button never clips), mutual screen-share lock (prevents simultaneous sharing with live race guard), real native Android background sync engine in TextifyKeepAliveService (REST token refresh + 1-read pings inbox + fallback runQuery + delivered double ticks + full-screen incoming call notifications even when swiped from Recents), BootReceiver, and ready-to-deploy FCM HTTP v1 Cloudflare Worker template."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
