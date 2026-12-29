@@ -38,6 +38,7 @@ import {
   startNativeScreenShare,
   stopNativeScreenShare,
 } from './notifications';
+import { enqueueCallPush, enqueueMessagePush, flushPushQueue } from './pushRelay';
 import type {
   CallDirection,
   CallRecord,
@@ -416,6 +417,43 @@ export async function updateRemoteUserProfile(
 
 export async function updateRemoteBlockedIds(uid: string, blockedIds: string[]): Promise<void> {
   await setDoc(doc(db, 'users', uid), { blockedIds }, { merge: true });
+}
+
+export async function registerUserDeviceToken(
+  uid: string,
+  deviceId: string,
+  token: string,
+  callAlerts = true
+): Promise<void> {
+  if (!uid || !deviceId || !token) return;
+  await setDoc(
+    doc(db, 'users', uid, 'devices', deviceId),
+    {
+      token,
+      platform: 'android',
+      callAlerts,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+export async function updateUserDeviceCallAlerts(
+  uid: string,
+  deviceId: string,
+  callAlerts: boolean
+): Promise<void> {
+  if (!uid || !deviceId) return;
+  await setDoc(
+    doc(db, 'users', uid, 'devices', deviceId),
+    { callAlerts, updatedAt: serverTimestamp() },
+    { merge: true }
+  ).catch(() => {});
+}
+
+export async function unregisterUserDeviceToken(uid: string, deviceId: string): Promise<void> {
+  if (!uid || !deviceId) return;
+  await deleteDoc(doc(db, 'users', uid, 'devices', deviceId)).catch(() => {});
 }
 
 export async function setUserPresence(uid: string, online: boolean): Promise<void> {
@@ -854,31 +892,21 @@ export function subscribeMessages(
   });
 }
 
-async function pingUsers(
-  targetUids: string[],
-  payload: Record<string, unknown>
-): Promise<void> {
-  const unique = Array.from(new Set(targetUids.filter(Boolean)));
-  if (unique.length === 0) return;
-  await Promise.allSettled(
-    unique.map((uid) => setDoc(doc(db, 'pings', uid), payload, { merge: true }))
-  );
-}
-
-async function bumpChatMeta(
+function applyBumpChatMetaToBatch(
+  batch: ReturnType<typeof writeBatch>,
   chatId: string,
   senderUid: string,
   peerUid: string | undefined,
   preview: string,
-  groupParticipants?: string[],
-  messageId?: string
-) {
+  groupParticipants: string[] | undefined,
+  messageId: string
+): void {
   const updates: Record<string, unknown> = {
     lastMessageText: preview,
     lastMessageSenderId: senderUid,
     lastMessageStatus: 'sent',
     lastMessageAt: serverTimestamp(),
-    ...(messageId ? { lastMessageId: messageId } : {}),
+    lastMessageId: messageId,
     [`typing.${senderUid}`]: 0,
   };
   if (groupParticipants && groupParticipants.length > 0) {
@@ -890,7 +918,7 @@ async function bumpChatMeta(
   } else if (peerUid && peerUid !== senderUid) {
     updates[`unread.${peerUid}`] = increment(1);
   }
-  await updateDoc(doc(db, 'chats', chatId), updates);
+  batch.update(doc(db, 'chats', chatId), updates);
 }
 
 export async function setChatTyping(
@@ -913,28 +941,20 @@ export async function sendTextMessage(
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'message');
   }
-  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
+  const batch = writeBatch(db);
+  batch.set(msgRef, {
     senderId: sender.uid,
     senderName: sender.name,
     text,
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, text, groupParticipants, msgRef.id);
-  const targets = groupParticipants?.length
-    ? groupParticipants.filter((uid) => uid !== sender.uid)
-    : peerUid
-      ? [peerUid]
-      : [];
-  void pingUsers(targets, {
-    senderId: sender.uid,
-    lastMsgAt: Date.now(),
-    lastMsgId: msgRef.id,
-    lastMsgChatId: chatId,
-    lastMsgSenderId: sender.uid,
-    lastMsgSenderName: sender.name,
-    lastMsgPreview: text.slice(0, 140),
-  });
+  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, text, groupParticipants, msgRef.id);
+  // Persist push job BEFORE awaiting commit so offline app-close never loses the push trigger
+  enqueueMessagePush(chatId, msgRef.id, true);
+  await batch.commit();
+  void flushPushQueue();
 }
 
 export async function sendStickerMessage(
@@ -948,28 +968,20 @@ export async function sendStickerMessage(
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'sticker');
   }
-  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
+  const preview = `Sticker: ${stickerLabel}`;
+  const batch = writeBatch(db);
+  batch.set(msgRef, {
     senderId: sender.uid,
     senderName: sender.name,
     stickerId,
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`, groupParticipants, msgRef.id);
-  const targets = groupParticipants?.length
-    ? groupParticipants.filter((uid) => uid !== sender.uid)
-    : peerUid
-      ? [peerUid]
-      : [];
-  void pingUsers(targets, {
-    senderId: sender.uid,
-    lastMsgAt: Date.now(),
-    lastMsgId: msgRef.id,
-    lastMsgChatId: chatId,
-    lastMsgSenderId: sender.uid,
-    lastMsgSenderName: sender.name,
-    lastMsgPreview: `Sticker: ${stickerLabel}`,
-  });
+  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
+  enqueueMessagePush(chatId, msgRef.id, true);
+  await batch.commit();
+  void flushPushQueue();
 }
 
 export function fileToDataUrl(file: File): Promise<string> {
@@ -1037,29 +1049,20 @@ export async function sendFileMessage(
     ...(duration ? { duration } : {}),
   };
 
-  const msgRef = await addDoc(collection(db, 'chats', chatId, 'messages'), {
+  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
+  const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
+  const batch = writeBatch(db);
+  batch.set(msgRef, {
     senderId: sender.uid,
     senderName: sender.name,
     attachment,
     status: 'sent',
     createdAt: serverTimestamp(),
   });
-  const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
-  await bumpChatMeta(chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
-  const targets = groupParticipants?.length
-    ? groupParticipants.filter((uid) => uid !== sender.uid)
-    : peerUid
-      ? [peerUid]
-      : [];
-  void pingUsers(targets, {
-    senderId: sender.uid,
-    lastMsgAt: Date.now(),
-    lastMsgId: msgRef.id,
-    lastMsgChatId: chatId,
-    lastMsgSenderId: sender.uid,
-    lastMsgSenderName: sender.name,
-    lastMsgPreview: preview.slice(0, 140),
-  });
+  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
+  enqueueMessagePush(chatId, msgRef.id, true);
+  await batch.commit();
+  void flushPushQueue();
   return { usedStorage };
 }
 
@@ -1646,14 +1649,7 @@ export async function startLiveWebRtcCall(params: {
     dateLabel: 'Today',
   });
 
-  void pingUsers([params.callee.uid], {
-    senderId: params.me.uid,
-    lastCallAt: Date.now(),
-    lastCallId: callId,
-    lastCallCallerId: params.me.uid,
-    lastCallCallerName: params.me.name,
-    lastCallType: params.type,
-  });
+  enqueueCallPush(callId);
 
   const flushIce = async () => {
     while (pendingIce.length > 0 && pc.remoteDescription) {
