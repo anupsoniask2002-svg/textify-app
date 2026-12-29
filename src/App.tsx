@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { auth, isFirebaseConfigured, reconnectFirestore } from './services/firebase';
+import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
+import { appConfig, auth, isFirebaseConfigured, reconnectFirestore } from './services/firebase';
 import {
   addGroupMembers,
   answerLiveWebRtcCall,
@@ -42,10 +42,12 @@ import {
 import { loadLocalState, saveLocalState } from './services/storage';
 import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUtils';
 import {
+  clearBackgroundSession,
   consumePendingNotificationChatId,
   requestSystemNotificationPermission,
   setNativeKeepAlive,
   showSystemNotification,
+  syncBackgroundSession,
   syncNativeStatusBar,
 } from './services/notifications';
 import type {
@@ -108,6 +110,7 @@ export const App: React.FC = () => {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [remoteScreenFrame, setRemoteScreenFrame] = useState<string | null>(null);
   const [localScreenPreview, setLocalScreenPreview] = useState<string | null>(null);
+  const [peerScreenSharing, setPeerScreenSharing] = useState<boolean>(false);
   const callCtrlRef = useRef<LiveCallController | null>(null);
   const lastHiddenAtRef = useRef<number>(0);
   const prevMsgCountRef = useRef<number>(0);
@@ -484,11 +487,76 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [activeCall?.phase, activeCall?.callId]);
 
-  // Keep-alive foreground service on Android so ColorOS/Android keeps Firestore socket active
+  // Keep-alive foreground service + native Auth session sync so closed-app Android background sync works
   useEffect(() => {
     const keepOn = Boolean(profile && emailVerified && (settings.backgroundService ?? true));
     void setNativeKeepAlive(keepOn);
   }, [profile?.uid, emailVerified, settings.backgroundService]);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    const syncToken = async (user: typeof auth.currentUser) => {
+      if (!user || !user.emailVerified) {
+        await clearBackgroundSession();
+        return;
+      }
+      try {
+        const res = await user.getIdTokenResult();
+        const expiryMs = Date.parse(res.expirationTime) || Date.now() + 3600_000;
+        const cur = settingsRef.current;
+        await syncBackgroundSession({
+          enabled: cur.backgroundService ?? true,
+          uid: user.uid,
+          idToken: res.token,
+          refreshToken: user.refreshToken || '',
+          tokenExpiryMs: expiryMs,
+          apiKey: appConfig.apiKey || '',
+          projectId: appConfig.projectId || '',
+          sound: cur.messageSounds,
+          vibrate: cur.vibration,
+          callAlerts: cur.callAlerts,
+          blockedIds: blockedIdsRef.current,
+        });
+      } catch {
+        // Ignore transient token fetch errors
+      }
+    };
+    const unsub = onIdTokenChanged(auth, (user) => {
+      void syncToken(user);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    const user = auth.currentUser;
+    if (!profile || !emailVerified || !user) return;
+    void user
+      .getIdTokenResult()
+      .then((res) =>
+        syncBackgroundSession({
+          enabled: settings.backgroundService ?? true,
+          uid: user.uid,
+          idToken: res.token,
+          refreshToken: user.refreshToken || '',
+          tokenExpiryMs: Date.parse(res.expirationTime) || Date.now() + 3600_000,
+          apiKey: appConfig.apiKey || '',
+          projectId: appConfig.projectId || '',
+          sound: settings.messageSounds,
+          vibrate: settings.vibration,
+          callAlerts: settings.callAlerts,
+          blockedIds,
+        })
+      )
+      .catch(() => {});
+  }, [
+    profile?.uid,
+    emailVerified,
+    settings.backgroundService,
+    settings.messageSounds,
+    settings.vibration,
+    settings.callAlerts,
+    blockedIds,
+  ]);
 
   // Reconnect Firestore WebChannel immediately after Android background resume (fixes stalled calls/msgs!)
   useEffect(() => {
@@ -532,6 +600,7 @@ export const App: React.FC = () => {
     setRemoteStream(null);
     setRemoteScreenFrame(null);
     setLocalScreenPreview(null);
+    setPeerScreenSharing(false);
   };
 
   const handleStartCall = async (contact: {
@@ -585,6 +654,7 @@ export const App: React.FC = () => {
         },
         onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
         onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
+        onPeerScreenSharing: (sharing) => setPeerScreenSharing(sharing),
         onLocalScreenStopped: () => {
           setLocalScreenPreview(null);
           setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
@@ -637,6 +707,7 @@ export const App: React.FC = () => {
         },
         onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
         onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
+        onPeerScreenSharing: (sharing) => setPeerScreenSharing(sharing),
         onLocalScreenStopped: () => {
           setLocalScreenPreview(null);
           setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
@@ -700,6 +771,10 @@ export const App: React.FC = () => {
       await ctrl.stopScreenShare();
       setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
       showToast('Screen sharing stopped');
+      return;
+    }
+    if (peerScreenSharing || remoteScreenFrame) {
+      showToast(`${activeCall.contactName} is already sharing their screen.`);
       return;
     }
     try {
@@ -1092,6 +1167,7 @@ export const App: React.FC = () => {
             onResetApp={async () => {
               cleanupCallMedia();
               setActiveCall(null);
+              await clearBackgroundSession();
               await logoutUser(profile.uid);
               setRoute({ name: 'auth' });
               showToast('Signed out of Textify');
@@ -1099,6 +1175,7 @@ export const App: React.FC = () => {
             onDeleteAccount={async () => {
               cleanupCallMedia();
               setActiveCall(null);
+              await clearBackgroundSession();
               await deleteCurrentAccount(profile);
               setProfile(null);
               setEmailVerified(false);
@@ -1119,6 +1196,7 @@ export const App: React.FC = () => {
             remoteStream={remoteStream}
             remoteScreenFrame={remoteScreenFrame}
             localScreenPreview={localScreenPreview}
+            peerScreenSharing={peerScreenSharing}
             onMinimize={() => setActiveCall((prev) => (prev ? { ...prev, minimized: true } : null))}
             onToggleSpeaker={() =>
               setActiveCall((prev) => (prev ? { ...prev, speaker: !prev.speaker } : null))
