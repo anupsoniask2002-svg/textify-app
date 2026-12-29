@@ -12,7 +12,7 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 
 export type FontSizeMode = 'small' | 'medium' | 'large';
 
-export type MessageStatus = 'sent' | 'delivered' | 'read';
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read';
 
 export type AttachmentKind = 'ppt' | 'pdf' | 'image' | 'doc' | 'audio';
 
@@ -65,7 +65,9 @@ export interface ChatThread {
   lastMessageText?: string;
   lastMessageTime?: string;
   lastMessageSenderId?: string;
+  lastMessageStatus?: MessageStatus;
   lastMessageAt?: number;
+  peerDeleted?: boolean;
   messages: ChatMessage[];
 }
 

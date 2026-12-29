@@ -1,7 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import {
-  ArrowDownLeft, ArrowUpRight, CheckCheck, MessageSquareText, MoreVertical,
-  Phone, PhoneMissed, ScanLine, Search, Settings, Sparkles, SquarePen, Video, X,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Check,
+  CheckCheck,
+  Clock,
+  MessageSquareText,
+  MoreVertical,
+  Phone,
+  PhoneMissed,
+  ScanLine,
+  Search,
+  Settings,
+  SquarePen,
+  Video,
+  X,
 } from 'lucide-react';
 import type { CallRecord, CallType, ChatThread, HomeTab } from '../types';
 import { formatDuration } from '../services/storage';
@@ -18,19 +31,36 @@ interface HomeScreenProps {
   onDismissWelcome: () => void;
   onOpenChat: (chatId: string) => void;
   onOpenCallDetails: (callId: string) => void;
-  onStartCall: (contact: { contactId: string; contactName: string; contactHandle: string; avatar?: string; type: CallType }) => void;
+  onStartCall: (contact: {
+    contactId: string;
+    contactName: string;
+    contactHandle: string;
+    avatar?: string;
+    type: CallType;
+  }) => void;
   onOpenSettings: () => void;
   onOpenQr: () => void;
   onOpenNewChat: () => void;
   onMarkAllRead: () => void;
-  onReplaySplash: () => void;
   hasMiniCallBar?: boolean;
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
-  myUid, activeTab, onTabChange, chats, calls, welcomeDismissed, onDismissWelcome,
-  onOpenChat, onOpenCallDetails, onStartCall, onOpenSettings, onOpenQr, onOpenNewChat,
-  onMarkAllRead, onReplaySplash, hasMiniCallBar = false,
+  myUid,
+  activeTab,
+  onTabChange,
+  chats,
+  calls,
+  welcomeDismissed,
+  onDismissWelcome,
+  onOpenChat,
+  onOpenCallDetails,
+  onStartCall,
+  onOpenSettings,
+  onOpenQr,
+  onOpenNewChat,
+  onMarkAllRead,
+  hasMiniCallBar = false,
 }) => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -40,112 +70,328 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     const q = query.trim().toLowerCase();
     if (!q) return chats;
     return chats.filter((chat) => {
-      const lastText = chat.lastMessageText ?? chat.messages[chat.messages.length - 1]?.text ?? '';
-      return chat.name.toLowerCase().includes(q) || lastText.toLowerCase().includes(q) || chat.handle.toLowerCase().includes(q);
+      const lastText =
+        chat.lastMessageText ?? chat.messages[chat.messages.length - 1]?.text ?? '';
+      return (
+        chat.name.toLowerCase().includes(q) ||
+        lastText.toLowerCase().includes(q) ||
+        chat.handle.toLowerCase().includes(q)
+      );
     });
   }, [chats, query]);
 
   const filteredCalls = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return calls;
-    return calls.filter((c) => c.contactName.toLowerCase().includes(q) || c.dateLabel.toLowerCase().includes(q) || c.direction.toLowerCase().includes(q));
+    return calls.filter(
+      (c) =>
+        c.contactName.toLowerCase().includes(q) ||
+        c.dateLabel.toLowerCase().includes(q) ||
+        c.direction.toLowerCase().includes(q)
+    );
   }, [calls, query]);
 
   return (
     <div className="screen-enter relative flex flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
-      <header className={`${hasMiniCallBar ? 'pt-3' : 'safe-top'} px-4 pb-2 flex items-center justify-between gap-2 bg-[var(--bg-app)] shrink-0`}>
+      {/* Top App Bar */}
+      <header
+        className={`${
+          hasMiniCallBar ? 'pt-3' : 'safe-top'
+        } px-4 pb-2 flex items-center justify-between gap-2 bg-[var(--bg-app)] shrink-0`}
+      >
         <div className="flex items-center gap-2.5 min-w-0">
           <TextifyLogo size={36} className="shrink-0" />
-          <h1 className="text-[24px] font-extrabold tracking-[-0.03em] text-[var(--ink-brand)] truncate">Textify</h1>
+          <h1 className="text-[24px] font-extrabold tracking-[-0.03em] text-[var(--ink-brand)] truncate">
+            Textify
+          </h1>
         </div>
+
         <div className="relative flex items-center gap-0.5 shrink-0">
-          <button type="button" onClick={() => { setSearchOpen((v) => !v); if (searchOpen) setQuery(''); }} className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable" aria-label={searchOpen ? 'Close search' : 'Search chats and calls'}>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen((v) => !v);
+              if (searchOpen) setQuery('');
+            }}
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+            aria-label={searchOpen ? 'Close search' : 'Search chats and calls'}
+          >
             {searchOpen ? <X size={21} strokeWidth={2} /> : <Search size={21} strokeWidth={2} />}
           </button>
-          <button type="button" onClick={onOpenQr} className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable" aria-label="Scan or view QR code">
+
+          <button
+            type="button"
+            onClick={onOpenQr}
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+            aria-label="Scan or view QR code"
+          >
             <ScanLine size={20} strokeWidth={2} />
           </button>
-          <button type="button" onClick={() => setMenuOpen((v) => !v)} className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable" aria-label="More options" aria-expanded={menuOpen}>
+
+          <button
+            type="button"
+            onClick={() => setMenuOpen((v) => !v)}
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+            aria-label="More options"
+            aria-expanded={menuOpen}
+          >
             <MoreVertical size={20} strokeWidth={2} />
           </button>
+
           {menuOpen && (
             <>
-              <div className="fixed inset-0 z-30" onClick={() => setMenuOpen(false)} aria-hidden="true" />
-              <div role="menu" className="absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]">
-                <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onOpenQr(); }} className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"><ScanLine size={16} className="text-[var(--ink-brand)]" /><span>Add friend (QR)</span></button>
-                <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onMarkAllRead(); }} className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"><CheckCheck size={16} className="text-[var(--ink-brand)]" /><span>Mark all read</span></button>
-                <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onOpenSettings(); }} className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"><Settings size={16} className="text-[var(--ink-brand)]" /><span>Settings</span></button>
-                <div className="my-1 border-t border-[var(--border-subtle)]" />
-                <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onReplaySplash(); }} className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-peach)]"><Sparkles size={16} className="text-[var(--accent)]" /><span>Replay splash</span></button>
+              <div
+                className="fixed inset-0 z-30"
+                onClick={() => setMenuOpen(false)}
+                aria-hidden="true"
+              />
+              <div
+                role="menu"
+                className="absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenQr();
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                >
+                  <ScanLine size={16} className="text-[var(--ink-brand)]" />
+                  <span>Add friend (QR)</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onMarkAllRead();
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                >
+                  <CheckCheck size={16} className="text-[var(--ink-brand)]" />
+                  <span>Mark all read</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenSettings();
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                >
+                  <Settings size={16} className="text-[var(--ink-brand)]" />
+                  <span>Settings</span>
+                </button>
               </div>
             </>
           )}
         </div>
       </header>
 
+      {/* Expandable Search Bar */}
       {searchOpen && (
         <div className="px-4 pb-2.5 shrink-0">
           <div className="flex items-center gap-2 rounded-full bg-[var(--bg-card)] px-4 py-2.5 ring-1 ring-[var(--border-subtle)] focus-within:ring-[var(--accent)]">
             <Search size={16} className="text-[var(--ink-muted)] shrink-0" aria-hidden="true" />
-            <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={activeTab === 'chats' ? 'Search chats or messages…' : 'Search calls…'} autoFocus className="w-full bg-transparent text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none" />
-            {query && <button type="button" onClick={() => setQuery('')} className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]" aria-label="Clear search"><X size={15} /></button>}
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={activeTab === 'chats' ? 'Search chats or messages…' : 'Search calls…'}
+              autoFocus
+              className="w-full bg-transparent text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                aria-label="Clear search"
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      <nav aria-label="Primary sections" className="px-4 pt-1.5 pb-3 grid grid-cols-2 gap-2 shrink-0">
-        <button type="button" onClick={() => onTabChange('chats')} aria-pressed={activeTab === 'chats'} className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${activeTab === 'chats' ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]' : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'}`}>
-          <MessageSquareText size={18} strokeWidth={2} aria-hidden="true" /><span>Chats</span>
+      {/* Segmented Pill Tabs: Chats | Calls */}
+      <nav
+        aria-label="Primary sections"
+        className="px-4 pt-1.5 pb-3 grid grid-cols-2 gap-2 shrink-0"
+      >
+        <button
+          type="button"
+          onClick={() => onTabChange('chats')}
+          aria-pressed={activeTab === 'chats'}
+          className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${
+            activeTab === 'chats'
+              ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
+              : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'
+          }`}
+        >
+          <MessageSquareText size={18} strokeWidth={2} aria-hidden="true" />
+          <span>Chats</span>
         </button>
-        <button type="button" onClick={() => onTabChange('calls')} aria-pressed={activeTab === 'calls'} className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${activeTab === 'calls' ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]' : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'}`}>
-          <Phone size={18} strokeWidth={2} aria-hidden="true" /><span>Calls</span>
+
+        <button
+          type="button"
+          onClick={() => onTabChange('calls')}
+          aria-pressed={activeTab === 'calls'}
+          className={`flex h-11 items-center justify-center gap-2 rounded-full text-[15px] font-semibold pressable ${
+            activeTab === 'calls'
+              ? 'bg-[var(--bg-peach)] text-[var(--ink-brand)]'
+              : 'bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-card)]'
+          }`}
+        >
+          <Phone size={18} strokeWidth={2} aria-hidden="true" />
+          <span>Calls</span>
         </button>
       </nav>
 
+      {/* Scrollable Body */}
       <main className="textify-scroll flex-1 px-4 pb-24">
         {activeTab === 'chats' ? (
           <>
             {!welcomeDismissed && !query && (
               <div className="mb-3.5 relative flex items-center gap-3.5 rounded-2xl bg-[var(--bg-card)] p-3.5 pr-10">
-                <div className="w-12 h-12 rounded-xl bg-[var(--bg-surface)] flex items-center justify-center shadow-xs shrink-0 ring-1 ring-[var(--border-subtle)]"><TextifyLogo size={28} /></div>
-                <div className="min-w-0">
-                  <h2 className="text-[16px] font-bold tracking-[-0.015em] text-[var(--ink-primary)] leading-snug">Welcome to Textify</h2>
-                  <p className="text-[13px] text-[var(--ink-secondary)] leading-snug mt-0.5">Tap the QR icon above to scan and add friends.</p>
+                <div className="w-12 h-12 rounded-xl bg-[var(--bg-surface)] flex items-center justify-center shadow-xs shrink-0 ring-1 ring-[var(--border-subtle)]">
+                  <TextifyLogo size={28} />
                 </div>
-                <button type="button" onClick={onDismissWelcome} className="absolute top-2 right-2 w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-peach)] pressable" aria-label="Dismiss welcome banner"><X size={16} strokeWidth={2} /></button>
+                <div className="min-w-0">
+                  <h2 className="text-[16px] font-bold tracking-[-0.015em] text-[var(--ink-primary)] leading-snug">
+                    Welcome to Textify
+                  </h2>
+                  <p className="text-[13px] text-[var(--ink-secondary)] leading-snug mt-0.5">
+                    Tap the QR icon above to scan and add friends.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissWelcome}
+                  className="absolute top-2 right-2 w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:bg-[var(--bg-peach)] pressable"
+                  aria-label="Dismiss welcome banner"
+                >
+                  <X size={16} strokeWidth={2} />
+                </button>
               </div>
             )}
+
             {filteredChats.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-14 text-center">
-                <div className="w-16 h-16 rounded-2xl bg-[var(--bg-peach)] flex items-center justify-center text-[var(--ink-brand)] mb-3.5"><ScanLine size={28} /></div>
-                <p className="text-[16px] font-bold text-[var(--ink-primary)]">{query ? 'No chats found' : 'No friends added yet'}</p>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1 max-w-[250px]">{query ? 'Try another name or message keyword.' : 'Share your QR code or search a friend by @username to start chatting and calling.'}</p>
+                <div className="w-16 h-16 rounded-2xl bg-[var(--bg-peach)] flex items-center justify-center text-[var(--ink-brand)] mb-3.5">
+                  <ScanLine size={28} />
+                </div>
+                <p className="text-[16px] font-bold text-[var(--ink-primary)]">
+                  {query ? 'No chats found' : 'No friends added yet'}
+                </p>
+                <p className="text-[13px] text-[var(--ink-muted)] mt-1 max-w-[250px]">
+                  {query
+                    ? 'Try another name or message keyword.'
+                    : 'Share your QR code or search a friend by @username to start chatting and calling.'}
+                </p>
                 {!query && (
-                  <button type="button" onClick={onOpenQr} className="mt-4 inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-[13.5px] font-bold text-white shadow-[var(--shadow-fab)] pressable"><ScanLine size={16} /><span>Add friend via QR</span></button>
+                  <button
+                    type="button"
+                    onClick={onOpenQr}
+                    className="mt-4 inline-flex items-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-[13.5px] font-bold text-white shadow-[var(--shadow-fab)] pressable"
+                  >
+                    <ScanLine size={16} />
+                    <span>Add friend via QR</span>
+                  </button>
                 )}
               </div>
             ) : (
               <ul className="divide-y divide-[var(--border-subtle)]">
                 {filteredChats.map((chat) => {
                   const lastMsg = chat.messages[chat.messages.length - 1];
-                  const isMine = (chat.lastMessageSenderId && chat.lastMessageSenderId === myUid) || lastMsg?.senderId === myUid || lastMsg?.senderId === 'me';
-                  const preview = chat.lastMessageText || (lastMsg?.stickerId ? 'Sticker' : lastMsg?.attachment ? `File: ${lastMsg.attachment.fileName}` : lastMsg?.text ?? 'Say hello!');
+                  const isMine =
+                    (chat.lastMessageSenderId && chat.lastMessageSenderId === myUid) ||
+                    lastMsg?.senderId === myUid ||
+                    lastMsg?.senderId === 'me';
+                  const preview =
+                    chat.lastMessageText ||
+                    (lastMsg?.stickerId
+                      ? 'Sticker'
+                      : lastMsg?.attachment
+                        ? `File: ${lastMsg.attachment.fileName}`
+                        : lastMsg?.text ?? 'Say hello!');
                   const time = chat.lastMessageTime || lastMsg?.time || '';
+
                   return (
                     <li key={chat.id} className="home-list-item">
-                      <button type="button" onClick={() => onOpenChat(chat.id)} className="w-full flex items-center gap-3.5 py-3.5 text-left rounded-xl hover:bg-[var(--bg-card)]/70 px-1.5 -mx-1.5 pressable">
-                        <Avatar src={chat.avatar} name={chat.name} size={52} isGroup={chat.isGroup} online={chat.online && !chat.isGroup} />
+                      <button
+                        type="button"
+                        onClick={() => onOpenChat(chat.id)}
+                        className="w-full flex items-center gap-3.5 py-3.5 text-left rounded-xl hover:bg-[var(--bg-card)]/70 px-1.5 -mx-1.5 pressable"
+                      >
+                        <Avatar
+                          src={chat.avatar}
+                          name={chat.name}
+                          size={52}
+                          isGroup={chat.isGroup}
+                          online={chat.online && !chat.isGroup}
+                        />
+
                         <div className="min-w-0 flex-1">
                           <div className="flex items-baseline justify-between gap-2">
-                            <span className="text-[16px] font-bold tracking-[-0.01em] text-[var(--ink-primary)] truncate">{chat.name}</span>
-                            <span className="text-[12px] font-medium text-[var(--ink-muted)] shrink-0 tabular-nums">{time}</span>
+                            <span className="text-[16px] font-bold tracking-[-0.01em] text-[var(--ink-primary)] truncate">
+                              {chat.name}
+                            </span>
+                            <span className="text-[12px] font-medium text-[var(--ink-muted)] shrink-0 tabular-nums">
+                              {time}
+                            </span>
                           </div>
+
                           <div className="mt-1 flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1 min-w-0">
-                              {isMine && preview !== 'Say hello!' && <CheckCheck size={16} strokeWidth={2.2} className="shrink-0 text-[var(--ink-secondary)]" aria-label="Delivered" />}
-                              <span className="text-[14px] text-[var(--ink-secondary)] truncate">{preview}</span>
+                              {isMine && preview !== 'Say hello!' && (
+                                chat.lastMessageStatus === 'sending' ? (
+                                  <Clock
+                                    size={13}
+                                    strokeWidth={2.2}
+                                    className="shrink-0 text-[var(--ink-muted)]"
+                                    aria-label="Sending"
+                                  />
+                                ) : chat.lastMessageStatus === 'sent' ? (
+                                  <Check
+                                    size={15}
+                                    strokeWidth={2.2}
+                                    className="shrink-0 text-[var(--ink-muted)]"
+                                    aria-label="Sent"
+                                  />
+                                ) : chat.lastMessageStatus === 'read' ? (
+                                  <CheckCheck
+                                    size={16}
+                                    strokeWidth={2.2}
+                                    className="shrink-0 text-[var(--accent-tick)]"
+                                    aria-label="Seen"
+                                  />
+                                ) : (
+                                  <CheckCheck
+                                    size={16}
+                                    strokeWidth={2.2}
+                                    className="shrink-0 text-[var(--ink-muted)]"
+                                    aria-label="Delivered"
+                                  />
+                                )
+                              )}
+                              <span className="text-[14px] text-[var(--ink-secondary)] truncate">
+                                {preview}
+                              </span>
                             </div>
-                            {chat.unreadCount > 0 && <span className="inline-flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[12px] font-bold text-white tabular-nums">{chat.unreadCount}</span>}
+
+                            {chat.unreadCount > 0 && (
+                              <span
+                                className="inline-flex h-[22px] min-w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] px-1.5 text-[12px] font-bold text-white tabular-nums"
+                                aria-label={`${chat.unreadCount} unread messages`}
+                              >
+                                {chat.unreadCount}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </button>
@@ -159,30 +405,93 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <>
             {filteredCalls.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 text-center">
-                <div className="w-14 h-14 rounded-2xl bg-[var(--bg-peach)] flex items-center justify-center text-[var(--ink-brand)] mb-3"><Phone size={24} /></div>
-                <p className="text-[15px] font-semibold text-[var(--ink-primary)]">No call history</p>
-                <p className="text-[13px] text-[var(--ink-muted)] mt-1">Open any friend's chat to start a live voice or video call.</p>
+                <div className="w-14 h-14 rounded-2xl bg-[var(--bg-peach)] flex items-center justify-center text-[var(--ink-brand)] mb-3">
+                  <Phone size={24} />
+                </div>
+                <p className="text-[15px] font-semibold text-[var(--ink-primary)]">
+                  No call history
+                </p>
+                <p className="text-[13px] text-[var(--ink-muted)] mt-1">
+                  Open any friend's chat to start a live voice or video call.
+                </p>
               </div>
             ) : (
               <ul className="divide-y divide-[var(--border-subtle)]">
                 {filteredCalls.map((call) => {
                   const isMissed = call.direction === 'missed';
                   return (
-                    <li key={call.id} className="home-list-item flex items-center gap-2 py-2.5">
-                      <button type="button" onClick={() => onOpenCallDetails(call.id)} className="flex flex-1 items-center gap-3.5 text-left rounded-xl py-1 px-1.5 -mx-1.5 hover:bg-[var(--bg-card)]/70 min-w-0 pressable">
-                        <Avatar src={call.avatar} name={call.contactName} size={50} isGroup={call.isGroup} />
+                    <li
+                      key={call.id}
+                      className="home-list-item flex items-center gap-2 py-2.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenCallDetails(call.id)}
+                        className="flex flex-1 items-center gap-3.5 text-left rounded-xl py-1 px-1.5 -mx-1.5 hover:bg-[var(--bg-card)]/70 min-w-0 pressable"
+                      >
+                        <Avatar
+                          src={call.avatar}
+                          name={call.contactName}
+                          size={50}
+                          isGroup={call.isGroup}
+                        />
                         <div className="min-w-0 flex-1">
-                          <div className={`text-[16px] font-bold truncate ${isMissed ? 'text-[var(--danger)]' : 'text-[var(--ink-primary)]'}`}>{call.contactName}</div>
+                          <div
+                            className={`text-[16px] font-bold truncate ${
+                              isMissed ? 'text-[var(--danger)]' : 'text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            {call.contactName}
+                          </div>
                           <div className="mt-0.5 flex items-center gap-1.5 text-[13px] text-[var(--ink-secondary)]">
-                            {call.direction === 'incoming' && <ArrowDownLeft size={14} className="text-[var(--online)] shrink-0" />}
-                            {call.direction === 'outgoing' && <ArrowUpRight size={14} className="text-[var(--accent)] shrink-0" />}
-                            {isMissed && <PhoneMissed size={13} className="text-[var(--danger)] shrink-0" />}
-                            <span className="truncate tabular-nums">{call.dateLabel}, {call.timeLabel}{call.durationSec > 0 ? ` · ${formatDuration(call.durationSec)}` : ''}</span>
+                            {call.direction === 'incoming' && (
+                              <ArrowDownLeft
+                                size={14}
+                                className="text-[var(--online)] shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            {call.direction === 'outgoing' && (
+                              <ArrowUpRight
+                                size={14}
+                                className="text-[var(--accent)] shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            {isMissed && (
+                              <PhoneMissed
+                                size={13}
+                                className="text-[var(--danger)] shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="truncate tabular-nums">
+                              {call.dateLabel}, {call.timeLabel}
+                              {call.durationSec > 0 ? ` · ${formatDuration(call.durationSec)}` : ''}
+                            </span>
                           </div>
                         </div>
                       </button>
-                      <button type="button" onClick={() => onStartCall({ contactId: call.contactId, contactName: call.contactName, contactHandle: call.contactHandle, avatar: call.avatar, type: call.type })} className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--accent)] hover:bg-[var(--bg-peach)] shrink-0 pressable" aria-label={`Start ${call.type} call with ${call.contactName}`}>
-                        {call.type === 'video' ? <Video size={20} strokeWidth={2} /> : <Phone size={19} strokeWidth={2} />}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartCall({
+                            contactId: call.contactId,
+                            contactName: call.contactName,
+                            contactHandle: call.contactHandle,
+                            avatar: call.avatar,
+                            type: call.type,
+                          })
+                        }
+                        className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--accent)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+                        aria-label={`Start ${call.type} call with ${call.contactName}`}
+                      >
+                        {call.type === 'video' ? (
+                          <Video size={20} strokeWidth={2} />
+                        ) : (
+                          <Phone size={19} strokeWidth={2} />
+                        )}
                       </button>
                     </li>
                   );
@@ -193,8 +502,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         )}
       </main>
 
-      <button type="button" onClick={onOpenNewChat} className="absolute right-5 bottom-5 z-20 flex h-[56px] w-[56px] items-center justify-center rounded-[18px] bg-[var(--accent)] text-white shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable" aria-label={activeTab === 'chats' ? 'Add friend or new chat' : 'Start a new call'}>
-        {activeTab === 'chats' ? <SquarePen size={23} strokeWidth={2.2} /> : <Phone size={22} strokeWidth={2.2} />}
+      {/* Floating Action Button */}
+      <button
+        type="button"
+        onClick={onOpenNewChat}
+        className="absolute right-5 bottom-5 z-20 flex h-[56px] w-[56px] items-center justify-center rounded-[18px] bg-[var(--accent)] text-white shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+        aria-label={activeTab === 'chats' ? 'Add friend or new chat' : 'Start a new call'}
+      >
+        {activeTab === 'chats' ? (
+          <SquarePen size={23} strokeWidth={2.2} />
+        ) : (
+          <Phone size={22} strokeWidth={2.2} />
+        )}
       </button>
     </div>
   );
