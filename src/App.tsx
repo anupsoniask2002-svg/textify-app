@@ -8,6 +8,7 @@ import {
   createGroupChat,
   deleteCallRecord,
   deleteCurrentAccount,
+  deleteMessageForMe,
   deleteRemoteMessage,
   ensureUserProfile,
   findUserByQuery,
@@ -131,6 +132,7 @@ export const App: React.FC = () => {
   const chatsInitializedRef = useRef(false);
   const seenChatTimesRef = useRef<Map<string, number>>(new Map());
   const seenChatTextsRef = useRef<Map<string, string>>(new Map());
+  const seenChatMsgIdsRef = useRef<Map<string, string>>(new Map());
 
   blockedIdsRef.current = blockedIds;
   settingsRef.current = settings;
@@ -292,6 +294,7 @@ export const App: React.FC = () => {
     chatsInitializedRef.current = false;
     seenChatTimesRef.current.clear();
     seenChatTextsRef.current.clear();
+    seenChatMsgIdsRef.current.clear();
     requestSystemNotificationPermission();
 
     const unsubChats = subscribeChats(
@@ -300,10 +303,11 @@ export const App: React.FC = () => {
         setChats(list);
 
         if (!chatsInitializedRef.current) {
-          // Seed initial timestamps/texts so opening the app never replays old alerts
+          // Seed initial timestamps/texts/IDs so opening the app never replays old alerts
           list.forEach((c) => {
             seenChatTimesRef.current.set(c.id, c.lastMessageAt ?? 0);
             seenChatTextsRef.current.set(c.id, c.lastMessageText || '');
+            seenChatMsgIdsRef.current.set(c.id, c.lastMessageId || '');
             if (
               c.lastMessageSenderId &&
               c.lastMessageSenderId !== profile.uid &&
@@ -319,11 +323,21 @@ export const App: React.FC = () => {
         list.forEach((c) => {
           const lastMs = c.lastMessageAt ?? 0;
           const lastText = c.lastMessageText || '';
+          const lastMsgId = c.lastMessageId || '';
           const prevMs = seenChatTimesRef.current.get(c.id) ?? 0;
           const prevText = seenChatTextsRef.current.get(c.id) ?? '';
+          const prevMsgId = seenChatMsgIdsRef.current.get(c.id) ?? '';
+
+          // Deduplicate strictly by unique Firestore message doc ID when present so
+          // serverTimestamp resolution or tick updates ('sent' -> 'delivered' -> 'read')
+          // never trigger a second notification!
+          const changed = lastMsgId
+            ? lastMsgId !== prevMsgId && (prevMs === 0 || lastMs >= prevMs)
+            : lastMs > prevMs || (lastMs === prevMs && lastText !== prevText);
           const isNewMessage =
+            !c.lastMessagePending &&
             Boolean(lastText) &&
-            (lastMs > prevMs || lastText !== prevText) &&
+            changed &&
             Boolean(c.lastMessageSenderId) &&
             c.lastMessageSenderId !== profile.uid &&
             !blockedIdsRef.current.includes(c.peerUid || '');
@@ -338,6 +352,7 @@ export const App: React.FC = () => {
 
           if (isNewMessage && (activeChatIdRef.current !== c.id || document.hidden)) {
             const cur = settingsRef.current;
+            const dedupKey = lastMsgId || `${c.id}|${c.lastMessageSenderId}|${lastText}`;
             playMessageChime(cur.messageSounds);
             triggerHaptic(cur.vibration, [100, 50, 100]);
             if (!document.hidden) {
@@ -353,14 +368,18 @@ export const App: React.FC = () => {
               title: c.name,
               body: lastText,
               chatId: c.id,
+              dedupKey,
               isCall: false,
               sound: cur.messageSounds,
               vibrate: cur.vibration,
             });
           }
 
-          seenChatTimesRef.current.set(c.id, lastMs);
-          seenChatTextsRef.current.set(c.id, lastText);
+          if (!c.lastMessagePending) {
+            seenChatTimesRef.current.set(c.id, lastMs);
+            seenChatTextsRef.current.set(c.id, lastText);
+            if (lastMsgId) seenChatMsgIdsRef.current.set(c.id, lastMsgId);
+          }
         });
       },
       (err) => showToast(`Chat sync error: ${err.message}`)
@@ -387,6 +406,7 @@ export const App: React.FC = () => {
           void showSystemNotification({
             title: `Incoming ${inc.type} call`,
             body: `${inc.callerName} is calling you…`,
+            dedupKey: `call:${inc.callId}`,
             isCall: true,
             sound: cur.messageSounds,
             vibrate: cur.vibration,
@@ -427,7 +447,7 @@ export const App: React.FC = () => {
       }
       prevMsgCountRef.current = msgs.length;
       setActiveMessages(msgs);
-    });
+    }, profile.uid);
     return () => unsub();
   }, [activeChatId, profile?.uid, emailVerified, settings.messageSounds, settings.vibration, settings.readReceipts]);
 
@@ -1043,8 +1063,16 @@ export const App: React.FC = () => {
             }}
             onDeleteMessage={async (chatId, msgId) => {
               try {
-                await deleteRemoteMessage(chatId, msgId);
-                showToast('Message deleted');
+                await deleteRemoteMessage(chatId, msgId, profile.uid);
+                showToast('Deleted for everyone');
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Delete failed');
+              }
+            }}
+            onDeleteMessageForMe={async (chatId, msgId) => {
+              try {
+                await deleteMessageForMe(chatId, msgId, profile.uid);
+                showToast('Deleted for you');
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Delete failed');
               }
