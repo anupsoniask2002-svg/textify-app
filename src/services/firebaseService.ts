@@ -845,6 +845,17 @@ export function subscribeMessages(
   });
 }
 
+async function pingUsers(
+  targetUids: string[],
+  payload: Record<string, unknown>
+): Promise<void> {
+  const unique = Array.from(new Set(targetUids.filter(Boolean)));
+  if (unique.length === 0) return;
+  await Promise.allSettled(
+    unique.map((uid) => setDoc(doc(db, 'pings', uid), payload, { merge: true }))
+  );
+}
+
 async function bumpChatMeta(
   chatId: string,
   senderUid: string,
@@ -899,6 +910,19 @@ export async function sendTextMessage(
     createdAt: serverTimestamp(),
   });
   await bumpChatMeta(chatId, sender.uid, peerUid, text, groupParticipants);
+  const targets = groupParticipants?.length
+    ? groupParticipants.filter((uid) => uid !== sender.uid)
+    : peerUid
+      ? [peerUid]
+      : [];
+  void pingUsers(targets, {
+    senderId: sender.uid,
+    lastMsgAt: Date.now(),
+    lastMsgChatId: chatId,
+    lastMsgSenderId: sender.uid,
+    lastMsgSenderName: sender.name,
+    lastMsgPreview: text.slice(0, 140),
+  });
 }
 
 export async function sendStickerMessage(
@@ -920,6 +944,19 @@ export async function sendStickerMessage(
     createdAt: serverTimestamp(),
   });
   await bumpChatMeta(chatId, sender.uid, peerUid, `Sticker: ${stickerLabel}`, groupParticipants);
+  const targets = groupParticipants?.length
+    ? groupParticipants.filter((uid) => uid !== sender.uid)
+    : peerUid
+      ? [peerUid]
+      : [];
+  void pingUsers(targets, {
+    senderId: sender.uid,
+    lastMsgAt: Date.now(),
+    lastMsgChatId: chatId,
+    lastMsgSenderId: sender.uid,
+    lastMsgSenderName: sender.name,
+    lastMsgPreview: `Sticker: ${stickerLabel}`,
+  });
 }
 
 export function fileToDataUrl(file: File): Promise<string> {
@@ -996,6 +1033,19 @@ export async function sendFileMessage(
   });
   const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
   await bumpChatMeta(chatId, sender.uid, peerUid, preview, groupParticipants);
+  const targets = groupParticipants?.length
+    ? groupParticipants.filter((uid) => uid !== sender.uid)
+    : peerUid
+      ? [peerUid]
+      : [];
+  void pingUsers(targets, {
+    senderId: sender.uid,
+    lastMsgAt: Date.now(),
+    lastMsgChatId: chatId,
+    lastMsgSenderId: sender.uid,
+    lastMsgSenderName: sender.name,
+    lastMsgPreview: preview.slice(0, 140),
+  });
   return { usedStorage };
 }
 
@@ -1149,6 +1199,8 @@ export interface LiveCallController {
 const SCREEN_CHUNK_CHARS = 12_000;
 
 function attachScreenShareHelpers(params: {
+  myUid: string;
+  isCaller: boolean;
   pc: RTCPeerConnection;
   callDocRef: ReturnType<typeof doc>;
   localStream: MediaStream;
@@ -1157,6 +1209,7 @@ function attachScreenShareHelpers(params: {
   onRemoteScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenStopped?: () => void;
+  onPeerScreenSharing?: (sharing: boolean) => void;
 }) {
   let screenStream: MediaStream | null = null;
   let originalCamTrack: MediaStreamTrack | null =
@@ -1165,10 +1218,37 @@ function attachScreenShareHelpers(params: {
   let screenDc: RTCDataChannel | null = null;
   let removeNativeListeners: (() => void) | null = null;
   let nativeSharingActive = false;
+  let localSharingFlag = false;
+  let peerSharing = false;
   let frameSeq = 0;
 
   // Incoming chunk reassembly buffer
   const recvBuffers = new Map<number, { total: number; parts: string[]; count: number }>();
+
+  const setPeerSharing = (val: boolean) => {
+    if (peerSharing !== val) {
+      peerSharing = val;
+      params.onPeerScreenSharing?.(val);
+    }
+    if (!val) {
+      recvBuffers.clear();
+      params.onRemoteScreenFrame?.(null);
+    }
+  };
+
+  const sendDataChannelMsg = (payload: Record<string, unknown>) => {
+    if (screenDc && screenDc.readyState === 'open') {
+      try {
+        screenDc.send(JSON.stringify(payload));
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  const writeSharerDoc = (uid: string | null) => {
+    void updateDoc(params.callDocRef, { screenSharerUid: uid }).catch(() => {});
+  };
 
   const bindDataChannel = (dc: RTCDataChannel) => {
     screenDc = dc;
@@ -1177,14 +1257,22 @@ function attachScreenShareHelpers(params: {
       try {
         const msg = JSON.parse(ev.data) as {
           t?: string;
+          u?: string;
           s?: number;
           i?: number;
           n?: number;
           d?: string;
         };
+        if (msg.t === 'start') {
+          if (localSharingFlag && !params.isCaller) {
+            // Tie-break: caller wins simultaneous screen-share tap
+            void stopScreenShare().then(() => params.onLocalScreenStopped?.());
+          }
+          setPeerSharing(true);
+          return;
+        }
         if (msg.t === 'stop') {
-          recvBuffers.clear();
-          params.onRemoteScreenFrame?.(null);
+          setPeerSharing(false);
           return;
         }
         if (
@@ -1194,6 +1282,7 @@ function attachScreenShareHelpers(params: {
           typeof msg.n === 'number' &&
           typeof msg.d === 'string'
         ) {
+          if (!peerSharing) setPeerSharing(true);
           let entry = recvBuffers.get(msg.s);
           if (!entry) {
             // Drop stale incomplete frames if we moved ahead
@@ -1219,8 +1308,7 @@ function attachScreenShareHelpers(params: {
       }
     };
     dc.onclose = () => {
-      recvBuffers.clear();
-      params.onRemoteScreenFrame?.(null);
+      setPeerSharing(false);
     };
   };
 
@@ -1240,13 +1328,18 @@ function attachScreenShareHelpers(params: {
     }
   };
 
-  const sendDataChannelStop = () => {
-    if (screenDc && screenDc.readyState === 'open') {
-      try {
-        screenDc.send(JSON.stringify({ t: 'stop' }));
-      } catch {
-        // Ignore
+  const sendDataChannelStart = () => sendDataChannelMsg({ t: 'start', u: params.myUid });
+  const sendDataChannelStop = () => sendDataChannelMsg({ t: 'stop' });
+
+  const syncRemoteSharer = (sharerUid: unknown) => {
+    const clean = typeof sharerUid === 'string' && sharerUid.length > 0 ? sharerUid : null;
+    if (clean && clean !== params.myUid) {
+      if (localSharingFlag && !params.isCaller) {
+        void stopScreenShare().then(() => params.onLocalScreenStopped?.());
       }
+      setPeerSharing(true);
+    } else if (!clean) {
+      setPeerSharing(false);
     }
   };
 
@@ -1262,6 +1355,9 @@ function attachScreenShareHelpers(params: {
   };
 
   const startScreenShare = async (): Promise<MediaStream | null> => {
+    if (peerSharing) {
+      throw new Error('The other person is already sharing their screen.');
+    }
     // Path 1: Native Android APK via MediaProjection + Foreground Service -> WebRTC DataChannel
     if (isNativeAndroid()) {
       removeNativeListeners?.();
@@ -1273,7 +1369,9 @@ function attachScreenShareHelpers(params: {
         onStopped: () => {
           if (nativeSharingActive) {
             nativeSharingActive = false;
+            localSharingFlag = false;
             sendDataChannelStop();
+            writeSharerDoc(null);
             params.onLocalScreenFrame?.(null);
             params.onLocalScreenStopped?.();
           }
@@ -1288,7 +1386,17 @@ function attachScreenShareHelpers(params: {
           removeNativeListeners = null;
           throw new Error('Could not start screen sharing.');
         }
+        if (peerSharing) {
+          // Peer beat us to it while Android's permission sheet was open
+          await stopNativeScreenShare();
+          removeNativeListeners?.();
+          removeNativeListeners = null;
+          throw new Error('The other person is already sharing their screen.');
+        }
         nativeSharingActive = true;
+        localSharingFlag = true;
+        sendDataChannelStart();
+        writeSharerDoc(params.myUid);
         return null;
       } catch (err) {
         removeNativeListeners?.();
@@ -1305,6 +1413,10 @@ function attachScreenShareHelpers(params: {
       video: true,
       audio: false,
     });
+    if (peerSharing) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw new Error('The other person is already sharing their screen.');
+    }
     screenStream = stream;
     const screenTrack = stream.getVideoTracks()[0];
     if (!screenTrack) {
@@ -1320,13 +1432,21 @@ function attachScreenShareHelpers(params: {
       addedVideoSender = params.pc.addTrack(screenTrack, stream);
       await renegotiate();
     }
+    localSharingFlag = true;
+    sendDataChannelStart();
+    writeSharerDoc(params.myUid);
     return stream;
   };
 
   const stopScreenShare = async (): Promise<void> => {
+    const wasLocal = localSharingFlag;
+    localSharingFlag = false;
     if (nativeSharingActive || isNativeAndroid()) {
       nativeSharingActive = false;
-      sendDataChannelStop();
+      if (wasLocal) {
+        sendDataChannelStop();
+        writeSharerDoc(null);
+      }
       params.onLocalScreenFrame?.(null);
       await stopNativeScreenShare();
       removeNativeListeners?.();
@@ -1335,6 +1455,10 @@ function attachScreenShareHelpers(params: {
     if (screenStream) {
       screenStream.getTracks().forEach((t) => t.stop());
       screenStream = null;
+      if (wasLocal) {
+        sendDataChannelStop();
+        writeSharerDoc(null);
+      }
     }
     if (addedVideoSender) {
       try {
@@ -1354,19 +1478,21 @@ function attachScreenShareHelpers(params: {
 
   return {
     bindDataChannel,
+    syncRemoteSharer,
     startScreenShare,
     stopScreenShare,
     cleanupScreen: () => {
-      if (nativeSharingActive) {
+      if (localSharingFlag || nativeSharingActive) {
+        localSharingFlag = false;
         nativeSharingActive = false;
         sendDataChannelStop();
+        writeSharerDoc(null);
         void stopNativeScreenShare();
       }
       removeNativeListeners?.();
       removeNativeListeners = null;
       params.onLocalScreenFrame?.(null);
-      params.onRemoteScreenFrame?.(null);
-      recvBuffers.clear();
+      setPeerSharing(false);
       if (screenStream) {
         screenStream.getTracks().forEach((t) => t.stop());
         screenStream = null;
@@ -1391,6 +1517,7 @@ export async function startLiveWebRtcCall(params: {
   onRemoteScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenStopped?: () => void;
+  onPeerScreenSharing?: (sharing: boolean) => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
     audio: true,
@@ -1421,6 +1548,8 @@ export async function startLiveWebRtcCall(params: {
   const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
 
   const screen = attachScreenShareHelpers({
+    myUid: params.me.uid,
+    isCaller: true,
     pc,
     callDocRef,
     localStream,
@@ -1431,6 +1560,7 @@ export async function startLiveWebRtcCall(params: {
     onRemoteScreenFrame: params.onRemoteScreenFrame,
     onLocalScreenFrame: params.onLocalScreenFrame,
     onLocalScreenStopped: params.onLocalScreenStopped,
+    onPeerScreenSharing: params.onPeerScreenSharing,
   });
   screen.bindDataChannel(screenDc);
   pc.ondatachannel = (ev) => {
@@ -1479,6 +1609,15 @@ export async function startLiveWebRtcCall(params: {
     dateLabel: 'Today',
   });
 
+  void pingUsers([params.callee.uid], {
+    senderId: params.me.uid,
+    lastCallAt: Date.now(),
+    lastCallId: callId,
+    lastCallCallerId: params.me.uid,
+    lastCallCallerName: params.me.name,
+    lastCallType: params.type,
+  });
+
   const flushIce = async () => {
     while (pendingIce.length > 0 && pc.remoteDescription) {
       const next = pendingIce.shift();
@@ -1489,6 +1628,7 @@ export async function startLiveWebRtcCall(params: {
   const unsubCall = onSnapshot(callDocRef, async (snap) => {
     const data = snap.data();
     if (!data) return;
+    screen.syncRemoteSharer(data.screenSharerUid);
     const remoteAnswerSeq = Number(data.answerSeq ?? 1);
     if (
       data.answer &&
@@ -1554,6 +1694,7 @@ export async function answerLiveWebRtcCall(params: {
   onRemoteScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenFrame?: (dataUrl: string | null) => void;
   onLocalScreenStopped?: () => void;
+  onPeerScreenSharing?: (sharing: boolean) => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
     audio: true,
@@ -1579,6 +1720,8 @@ export async function answerLiveWebRtcCall(params: {
   const answerCandidatesCol = collection(callDocRef, 'answerCandidates');
 
   const screen = attachScreenShareHelpers({
+    myUid: params.incoming.calleeId,
+    isCaller: false,
     pc,
     callDocRef,
     localStream,
@@ -1589,6 +1732,7 @@ export async function answerLiveWebRtcCall(params: {
     onRemoteScreenFrame: params.onRemoteScreenFrame,
     onLocalScreenFrame: params.onLocalScreenFrame,
     onLocalScreenStopped: params.onLocalScreenStopped,
+    onPeerScreenSharing: params.onPeerScreenSharing,
   });
 
   pc.ondatachannel = (ev) => {
@@ -1627,6 +1771,7 @@ export async function answerLiveWebRtcCall(params: {
   const unsubCall = onSnapshot(callDocRef, async (snap) => {
     const data = snap.data();
     if (!data) return;
+    screen.syncRemoteSharer(data.screenSharerUid);
     const remoteOfferSeq = Number(data.offerSeq ?? 1);
     if (data.offer && remoteOfferSeq > offerSeqHandled) {
       offerSeqHandled = remoteOfferSeq;
