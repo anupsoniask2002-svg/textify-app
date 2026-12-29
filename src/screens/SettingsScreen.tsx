@@ -28,11 +28,9 @@ import { APP_VERSION } from '../data/seed';
 import { formatBytes, getLocalStorageUsageBytes } from '../services/storage';
 import {
   SUPPORT_EMAIL,
-  isBatteryUnrestricted,
   isNativeAndroid,
   isSystemNotificationsEnabled,
   openSupportEmail,
-  requestBatteryUnrestricted,
   requestSystemNotificationPermission,
   showSystemNotification,
 } from '../services/notifications';
@@ -57,6 +55,8 @@ interface SettingsScreenProps {
   profile: UserProfile;
   settings: AppSettings;
   blockedCount: number;
+  fcmRegistered?: boolean;
+  pushRelayConfigured?: boolean;
   onBack: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onEditProfile: () => void;
@@ -108,6 +108,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   profile,
   settings,
   blockedCount,
+  fcmRegistered = false,
+  pushRelayConfigured = false,
   onBack,
   onUpdateSettings,
   onEditProfile,
@@ -125,7 +127,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
-  const [batteryOk, setBatteryOk] = useState<boolean>(true);
   const listScopeRef = useRef<HTMLElement>(null);
 
   useGSAP(
@@ -152,7 +153,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   const refreshNotifStatus = useCallback(() => {
     void isSystemNotificationsEnabled().then(setSysNotifEnabled);
-    void isBatteryUnrestricted().then(setBatteryOk);
   }, []);
 
   useEffect(() => {
@@ -424,36 +424,29 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 value={settings.callAlerts}
                 onChange={(v) => onUpdateSettings({ callAlerts: v })}
               />
-              {isNativeAndroid() && (
-                <ToggleRow
-                  title="Background connection"
-                  desc="Keeps Textify listening when minimized so calls and messages arrive live"
-                  value={settings.backgroundService ?? true}
-                  onChange={(v) => onUpdateSettings({ backgroundService: v })}
-                />
-              )}
             </div>
 
-            {isNativeAndroid() && !batteryOk && (
-              <div className="rounded-2xl bg-[var(--bg-peach)] p-3.5 flex items-center justify-between gap-3">
-                <div>
+            {isNativeAndroid() && (
+              <div className="rounded-2xl bg-[var(--bg-peach)] p-3.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
                   <div className="text-[13.5px] font-bold text-[var(--ink-brand)]">
-                    Battery restriction active
+                    Push notifications (FCM)
                   </div>
-                  <div className="text-[12px] text-[var(--ink-secondary)]">
-                    Allow unrestricted battery so Android stops pausing Textify calls &amp; messages
-                  </div>
+                  <span className="rounded-full bg-[var(--bg-card)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--ink-brand)]">
+                    {fcmRegistered && pushRelayConfigured
+                      ? 'Active'
+                      : fcmRegistered
+                        ? 'Relay pending'
+                        : 'Pending setup'}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void requestBatteryUnrestricted();
-                    onToast('Select Allow to keep calls & messages reliable');
-                  }}
-                  className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-bold text-white pressable"
-                >
-                  Allow
-                </button>
+                <div className="text-[12px] text-[var(--ink-secondary)] leading-snug">
+                  {fcmRegistered && pushRelayConfigured
+                    ? 'Delivered via Firebase Cloud Messaging HTTP v1 even when Textify is closed — no background service needed.'
+                    : !fcmRegistered
+                      ? 'Waiting for FCM token registration (requires google-services.json in this build).'
+                      : 'FCM token ready. Configure VITE_FCM_RELAY_URL to activate closed-app pushes.'}
+                </div>
               </div>
             )}
 
@@ -507,7 +500,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
 
             <p className="text-[12px] text-[var(--ink-muted)] leading-snug">
-              Message sounds and vibration toggles apply to both in-app chimes and Android alerts. Keep Textify running in the background for live notifications.
+              Message sounds and vibration toggles apply to both in-app chimes and Android alerts. Note: manually choosing Force Stop in Android Settings pauses all pushes (even for WhatsApp) until you reopen Textify.
             </p>
           </div>
         );
@@ -798,11 +791,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           onClick={() => setSheet(null)}
         >
           <div
+            className="sheet-pop w-full max-h-[82%] rounded-t-3xl bg-[var(--bg-surface)] p-5 pb-7 shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
-            className="sheet-up w-full max-h-[82%] flex flex-col rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
           >
-            <div className="flex items-center justify-between mb-4 shrink-0">
-              <h2 className="text-[19px] font-extrabold text-[var(--ink-brand)] capitalize">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-[18px] font-extrabold text-[var(--ink-brand)] capitalize">
                 {items.find((i) => i.id === sheet)?.title}
               </h2>
               <button
