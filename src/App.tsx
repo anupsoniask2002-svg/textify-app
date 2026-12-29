@@ -1667,6 +1667,8 @@ export const App: React.FC = () => {
         {showLockScreen && profile && (
           <LockScreen
             uid={profile.uid}
+            soundEnabled={settings.messageSounds}
+            vibrateEnabled={settings.vibration}
             onUnlock={() => setAppLocked(false)}
             onSignOut={() => {
               void (async () => {
