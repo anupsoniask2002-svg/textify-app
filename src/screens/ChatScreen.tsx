@@ -205,7 +205,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(116, Math.max(24, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(116, Math.max(22, el.scrollHeight))}px`;
   }, [draft]);
 
   const handleSubmit = (e?: React.FormEvent) => {
@@ -216,7 +216,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     void onSendMessage(chat.id, text);
     setDraft('');
     setPickerOpen(false);
-    if (textareaRef.current) textareaRef.current.style.height = '24px';
+    if (textareaRef.current) textareaRef.current.style.height = '22px';
   };
 
   const handleDownload = (msgId: string, fileName: string, url?: string) => {
@@ -347,7 +347,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   };
 
   return (
-    <div className="relative flex flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
+    <div className="relative flex w-full max-w-full min-w-0 flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
       {wallpaperEnabled && <ChatWallpaperWaves />}
 
       {/* Chat Header */}
@@ -830,7 +830,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       ) : (
       <form
         onSubmit={handleSubmit}
-        className="relative z-20 safe-bottom px-3 pt-2 flex items-center gap-2 bg-[var(--bg-app)]/92 backdrop-blur-sm shrink-0"
+        className="relative z-20 safe-bottom w-full max-w-full min-w-0 overflow-hidden px-2 sm:px-3 pt-2 flex items-center gap-1.5 sm:gap-2 bg-[var(--bg-app)]/92 backdrop-blur-sm shrink-0"
       >
         <button
           type="button"
@@ -838,23 +838,23 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             setAttachOpen((v) => !v);
             setPickerOpen(false);
           }}
-          className="h-11 w-11 rounded-full bg-[var(--bg-peach)] text-[var(--accent)] flex items-center justify-center shrink-0 hover:bg-[var(--bg-peach-strong)] pressable"
+          className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--bg-peach)] text-[var(--accent)] flex items-center justify-center shrink-0 hover:bg-[var(--bg-peach-strong)] pressable"
           aria-label="Add attachment"
         >
           {attachOpen ? <X size={20} strokeWidth={2.4} /> : <Plus size={22} strokeWidth={2.4} />}
         </button>
 
         {recording ? (
-          <div className="flex h-11 flex-1 items-center gap-3 rounded-full bg-[var(--bg-surface)] px-4 ring-1 ring-[var(--accent)] shadow-[var(--shadow-soft)]">
-            <span className="w-2.5 h-2.5 rounded-full bg-[var(--call-end)] animate-pulse" />
-            <span className="text-[14px] font-semibold text-[var(--ink-primary)] tabular-nums">
+          <div className="flex h-10 sm:h-11 min-w-0 flex-1 overflow-hidden items-center gap-2 rounded-full bg-[var(--bg-surface)] px-3 ring-1 ring-[var(--accent)] shadow-[var(--shadow-soft)]">
+            <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-[var(--call-end)] animate-pulse" />
+            <span className="text-[13px] sm:text-[14px] shrink-0 font-semibold text-[var(--ink-primary)] tabular-nums">
               0:{String(recordSec).padStart(2, '0')}
             </span>
-            <div className="flex items-center gap-1 flex-1 justify-center">
+            <div className="flex min-w-0 items-center gap-1 flex-1 justify-center overflow-hidden">
               {[0, 0.15, 0.3, 0.1, 0.25, 0.4, 0.2].map((d, i) => (
                 <span
                   key={i}
-                  className="voice-bar w-[3px] h-4 rounded-full bg-[var(--accent)]"
+                  className="voice-bar w-[3px] h-4 rounded-full bg-[var(--accent)] shrink-0"
                   style={{ animationDelay: `${d}s` }}
                 />
               ))}
@@ -862,37 +862,40 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               type="button"
               onClick={cancelVoiceRecording}
-              className="text-[12px] font-semibold text-[var(--danger)]"
+              className="text-[12px] shrink-0 font-semibold text-[var(--danger)]"
             >
               Cancel
             </button>
           </div>
         ) : (
-          <div className="flex min-h-[44px] flex-1 items-end gap-1.5 rounded-[24px] bg-[var(--bg-surface)] pl-4 pr-2 py-2 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)] shadow-[var(--shadow-soft)]">
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              enterKeyHint="enter"
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onKeyDown={(e) => {
-                // Plain Enter inserts a new line; Ctrl/Cmd+Enter sends (desktop convenience)
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  handleSubmit();
-                }
-              }}
-              onBlur={stopTypingNow}
-              placeholder="Message…"
-              className="min-w-0 flex-1 resize-none bg-transparent text-[15px] leading-[1.38] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-[2px]"
-            />
+          <div className="flex min-h-[42px] sm:min-h-[44px] min-w-0 flex-1 overflow-hidden items-end gap-1 rounded-[24px] bg-[var(--bg-surface)] pl-3.5 pr-1.5 py-[5px] sm:py-1.5 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)] shadow-[var(--shadow-soft)]">
+            <div className="flex min-h-[32px] min-w-0 flex-1 items-center">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                cols={1}
+                enterKeyHint="enter"
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onKeyDown={(e) => {
+                  // Plain Enter inserts a new line; Ctrl/Cmd+Enter sends (desktop convenience)
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSubmit();
+                  }
+                }}
+                onBlur={stopTypingNow}
+                placeholder="Message…"
+                className="block w-full min-w-0 resize-none bg-transparent text-[15px] leading-[22px] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-0 m-0"
+              />
+            </div>
             <button
               type="button"
               onClick={() => {
                 setPickerOpen((v) => !v);
                 setAttachOpen(false);
               }}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+              className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
               aria-label="Open emojis, stickers and packs"
             >
               <Smile size={20} strokeWidth={1.9} />
@@ -900,7 +903,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+              className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
               aria-label="Attach a file"
             >
               <Paperclip size={19} strokeWidth={1.9} />
@@ -911,7 +914,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {draft.trim() ? (
           <button
             type="submit"
-            className="h-11 w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send message"
           >
             <SendHorizontal size={19} strokeWidth={2.2} />
@@ -920,7 +923,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             type="button"
             onClick={stopAndSendVoice}
-            className="h-11 w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send voice note"
           >
             <SendHorizontal size={19} strokeWidth={2.2} />
@@ -929,7 +932,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             type="button"
             onClick={() => void startVoiceRecording()}
-            className="h-11 w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
+            className="h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Record voice message"
           >
             <Mic size={20} strokeWidth={2.2} />

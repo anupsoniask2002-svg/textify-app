@@ -27,6 +27,7 @@ interface CallScreenProps {
   remoteStream?: MediaStream | null;
   remoteScreenFrame?: string | null;
   localScreenPreview?: string | null;
+  peerScreenSharing?: boolean;
   onMinimize: () => void;
   onToggleSpeaker: () => void;
   onToggleMute: () => void;
@@ -44,6 +45,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   remoteStream,
   remoteScreenFrame = null,
   localScreenPreview = null,
+  peerScreenSharing = false,
   onMinimize,
   onToggleSpeaker,
   onToggleMute,
@@ -61,10 +63,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
 
   const hasRemoteVideo = Boolean(remoteStream?.getVideoTracks().some((t) => t.readyState === 'live'));
+  const peerIsSharing = Boolean((peerScreenSharing || remoteScreenFrame) && !call.screenSharing);
   const isVideoLayout =
     call.type === 'video' ||
     hasRemoteVideo ||
     Boolean(remoteScreenFrame) ||
+    peerIsSharing ||
     Boolean(call.screenSharing);
 
   useEffect(() => {
@@ -118,6 +122,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             alt={`${call.contactName}'s shared screen`}
             className="absolute inset-0 w-full h-full object-contain bg-black z-10"
           />
+        )}
+
+        {/* Waiting state while peer just started sharing before first frame arrives */}
+        {peerIsSharing && !remoteScreenFrame && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#18120E] px-6 text-center gap-3">
+            <span className="inline-flex items-center gap-2 rounded-full bg-white/10 px-4 py-2 text-[13px] font-semibold text-white/90 ring-1 ring-white/15">
+              <MonitorUp size={15} className="text-[var(--accent)] animate-pulse" />
+              {call.contactName} is sharing their screen…
+            </span>
+          </div>
         )}
 
         {/* Local screen share status when sender is sharing (Voice or Video call) */}
@@ -233,10 +247,27 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
             <button
               type="button"
-              onClick={onToggleScreenShare}
-              aria-label={call.screenSharing ? 'Stop screen share' : 'Share screen'}
-              className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors pressable ${
-                call.screenSharing ? 'bg-[var(--accent)] text-white' : 'bg-white/20 text-white'
+              onClick={() => {
+                if (peerIsSharing) {
+                  onToast(`${call.contactName} is already sharing their screen.`);
+                  return;
+                }
+                onToggleScreenShare();
+              }}
+              aria-disabled={peerIsSharing}
+              aria-label={
+                call.screenSharing
+                  ? 'Stop screen share'
+                  : peerIsSharing
+                    ? `${call.contactName} is sharing`
+                    : 'Share screen'
+              }
+              className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors ${
+                call.screenSharing
+                  ? 'bg-[var(--accent)] text-white pressable'
+                  : peerIsSharing
+                    ? 'bg-white/10 text-white/40 opacity-60 cursor-not-allowed'
+                    : 'bg-white/20 text-white pressable'
               }`}
             >
               {call.screenSharing ? <MonitorOff size={20} /> : <MonitorUp size={20} />}
@@ -369,14 +400,29 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  aria-disabled={peerIsSharing}
                   onClick={() => {
                     setMenuOpen(false);
+                    if (peerIsSharing) {
+                      onToast(`${call.contactName} is already sharing their screen.`);
+                      return;
+                    }
                     onToggleScreenShare();
                   }}
-                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+                  className={`flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium ${
+                    peerIsSharing
+                      ? 'text-[var(--ink-muted)] opacity-60'
+                      : 'text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]'
+                  }`}
                 >
                   <MonitorUp size={15} />
-                  <span>{call.screenSharing ? 'Stop sharing' : 'Share screen'}</span>
+                  <span>
+                    {call.screenSharing
+                      ? 'Stop sharing'
+                      : peerIsSharing
+                        ? 'Screen in use'
+                        : 'Share screen'}
+                  </span>
                 </button>
               </div>
             </>
@@ -455,9 +501,16 @@ export const CallScreen: React.FC<CallScreenProps> = ({
 
           <button
             type="button"
-            onClick={onToggleScreenShare}
+            onClick={() => {
+              if (peerIsSharing) {
+                onToast(`${call.contactName} is already sharing their screen.`);
+                return;
+              }
+              onToggleScreenShare();
+            }}
+            aria-disabled={peerIsSharing}
             aria-pressed={Boolean(call.screenSharing)}
-            className="flex flex-col items-center gap-1.5 pressable"
+            className={`flex flex-col items-center gap-1.5 ${peerIsSharing ? 'opacity-50' : 'pressable'}`}
           >
             <span
               className={`flex h-[60px] w-[60px] items-center justify-center rounded-[20px] transition-colors ${
@@ -468,7 +521,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             >
               {call.screenSharing ? <MonitorOff size={22} /> : <MonitorUp size={22} />}
             </span>
-            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">Share</span>
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
+              {peerIsSharing ? 'In use' : 'Share'}
+            </span>
           </button>
 
           <button
