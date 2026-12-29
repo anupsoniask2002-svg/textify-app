@@ -396,6 +396,8 @@ export function subscribeUserPresence(
     online: boolean;
     lastSeen: string;
     name?: string;
+    handle?: string;
+    bio?: string;
     avatar?: string;
     deleted?: boolean;
   }) => void
@@ -415,10 +417,36 @@ export function subscribeUserPresence(
       online,
       lastSeen,
       name: d.name as string | undefined,
+      handle: d.username as string | undefined,
+      bio: d.bio as string | undefined,
       avatar: d.avatar as string | undefined,
       deleted: false,
     });
   });
+}
+
+function toParticipantProfile(
+  uid: string,
+  d: Record<string, unknown>,
+  fallbackHandle = '@user'
+): ParticipantProfile {
+  const online = Boolean(d.online);
+  const lastMs = d.lastSeen ? toMillis(d.lastSeen) : 0;
+  const lastSeen = online
+    ? 'Online'
+    : lastMs
+      ? `Last seen ${formatDateDivider(lastMs)} ${formatClockFromMs(lastMs)}`
+      : 'Offline';
+  return {
+    uid,
+    name: (d.name as string) || 'Textify User',
+    handle: (d.username as string) || fallbackHandle,
+    email: (d.email as string) || '',
+    bio: (d.bio as string) || 'Simple. Private. Fast.',
+    avatar: (d.avatar as string) || '',
+    online,
+    lastSeen,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -434,15 +462,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
   if (qrMatch) {
     const snap = await getDoc(doc(db, 'users', qrMatch[1]));
     if (snap.exists() && snap.data()?.deleted !== true) {
-      const d = snap.data();
-      return {
-        uid: snap.id,
-        name: (d.name as string) || 'Textify User',
-        handle: (d.username as string) || `@${snap.id.slice(0, 6)}`,
-        email: (d.email as string) || '',
-        avatar: (d.avatar as string) || '',
-        online: Boolean(d.online),
-      };
+      return toParticipantProfile(snap.id, snap.data(), `@${snap.id.slice(0, 6)}`);
     }
     return null;
   }
@@ -453,15 +473,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
     const res = await getDocs(q);
     const snap = res.docs.find((docSnap) => docSnap.data()?.deleted !== true);
     if (snap) {
-      const d = snap.data();
-      return {
-        uid: snap.id,
-        name: (d.name as string) || 'Textify User',
-        handle: (d.username as string) || '@user',
-        email: (d.email as string) || '',
-        avatar: (d.avatar as string) || '',
-        online: Boolean(d.online),
-      };
+      return toParticipantProfile(snap.id, snap.data());
     }
   }
 
@@ -473,15 +485,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
       const targetUid = unameSnap.data().uid as string;
       const snap = await getDoc(doc(db, 'users', targetUid));
       if (snap.exists() && snap.data()?.deleted !== true) {
-        const d = snap.data();
-        return {
-          uid: snap.id,
-          name: (d.name as string) || 'Textify User',
-          handle: (d.username as string) || `@${slug}`,
-          email: (d.email as string) || '',
-          avatar: (d.avatar as string) || '',
-          online: Boolean(d.online),
-        };
+        return toParticipantProfile(snap.id, snap.data(), `@${slug}`);
       }
     }
   }
@@ -489,15 +493,7 @@ export async function findUserByQuery(raw: string): Promise<ParticipantProfile |
   // 4) Direct UID fallback
   const byId = await getDoc(doc(db, 'users', trimmed));
   if (byId.exists() && byId.data()?.deleted !== true) {
-    const d = byId.data();
-    return {
-      uid: byId.id,
-      name: (d.name as string) || 'Textify User',
-      handle: (d.username as string) || '@user',
-      email: (d.email as string) || '',
-      avatar: (d.avatar as string) || '',
-      online: Boolean(d.online),
-    };
+    return toParticipantProfile(byId.id, byId.data());
   }
 
   return null;
@@ -879,6 +875,28 @@ export async function clearRemoteChat(chatId: string): Promise<void> {
   snap.docs.forEach((d) => batch.delete(d.ref));
   batch.update(doc(db, 'chats', chatId), { lastMessageText: '', lastMessageSenderId: '' });
   await batch.commit();
+}
+
+export async function removeFriendAndChat(
+  myUid: string,
+  chatId: string,
+  peerUid?: string
+): Promise<void> {
+  // Remove friend entry (non-fatal if absent)
+  if (peerUid) {
+    await deleteDoc(doc(db, 'users', myUid, 'friends', peerUid)).catch(() => {});
+  }
+
+  // Delete all messages inside the chat in chunks of 400
+  const msgsSnap = await getDocs(collection(db, 'chats', chatId, 'messages'));
+  for (let i = 0; i < msgsSnap.docs.length; i += 400) {
+    const batch = writeBatch(db);
+    msgsSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+
+  // Delete the chat document itself so it disappears cleanly from the Home list
+  await deleteDoc(doc(db, 'chats', chatId));
 }
 
 // ---------------------------------------------------------------------------
