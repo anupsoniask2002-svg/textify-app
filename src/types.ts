@@ -43,6 +43,7 @@ export interface ParticipantProfile {
   name: string;
   handle: string;
   email?: string;
+  bio?: string;
   avatar?: string;
   online?: boolean;
   lastSeen?: string;
