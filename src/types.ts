@@ -126,6 +126,7 @@ export interface AppSettings {
   autoDownloadWifi: boolean;
   language: string;
   simulatedReplies: boolean;
+  backgroundService?: boolean;
 }
 
 export interface TextifyState {

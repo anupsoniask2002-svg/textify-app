@@ -1,6 +1,6 @@
 import type { TextifyState } from '../types';
 
-export const APP_VERSION = '1.0.6';
+export const APP_VERSION = '1.0.7';
 
 /**
  * Clean default local preferences state.
@@ -31,6 +31,7 @@ export const SEED_STATE: TextifyState = {
     autoDownloadWifi: true,
     language: 'English',
     simulatedReplies: false,
+    backgroundService: true,
   },
   chats: [],
   calls: [],

@@ -1,6 +1,8 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import {
+  disableNetwork,
+  enableNetwork,
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
@@ -27,7 +29,10 @@ export const auth = getAuth(app);
 
 let dbInstance;
 try {
+  // experimentalAutoDetectLongPolling prevents stalled WebChannel streams on
+  // Android WebView and Indian mobile carrier NAT (Jio / Airtel).
   dbInstance = initializeFirestore(app, {
+    experimentalAutoDetectLongPolling: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
     }),
@@ -39,3 +44,20 @@ try {
 export const db = dbInstance;
 export const storage = getStorage(app);
 export const appConfig = firebaseConfig;
+
+let reconnecting = false;
+/**
+ * Forces Firestore to tear down any half-open/frozen WebChannel socket after
+ * Android background resume and immediately reconnect.
+ */
+export async function reconnectFirestore(): Promise<void> {
+  if (!isFirebaseConfigured || reconnecting) return;
+  reconnecting = true;
+  try {
+    await disableNetwork(db).catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+    await enableNetwork(db).catch(() => {});
+  } finally {
+    reconnecting = false;
+  }
+}

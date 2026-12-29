@@ -1,9 +1,12 @@
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 /**
- * Native Android + Web notification & Gmail helper for Textify.
- * Uses the registered Capacitor plugin `TextifyNative` on Android (guaranteed ready before frame #1!)
- * and falls back gracefully to the Web Notification API and mailto: in browsers.
+ * Native Android + Web bridge for Textify:
+ * - Notifications (8 channels respecting sound/vibrate toggles)
+ * - Direct Gmail support launcher
+ * - Dynamic Light/Dark status bar icon contrast
+ * - Native MediaProjection Screen Share (frames delivered to JS for WebRTC DataChannel)
+ * - Background remoteMessaging Keep-Alive service & battery-optimization helper
  */
 
 interface TextifyNativePluginInterface {
@@ -20,6 +23,19 @@ interface TextifyNativePluginInterface {
   consumePendingChatId: () => Promise<{ chatId: string }>;
   setStatusBarStyle: (opts: { dark: boolean }) => Promise<void>;
   openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
+  startScreenShare: () => Promise<{ started: boolean }>;
+  stopScreenShare: () => Promise<void>;
+  setKeepAliveEnabled: (opts: { enabled: boolean }) => Promise<void>;
+  isIgnoringBatteryOptimizations: () => Promise<{ ignoring: boolean }>;
+  requestIgnoreBatteryOptimizations: () => Promise<void>;
+  addListener(
+    eventName: 'screenFrame',
+    cb: (ev: { data: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'screenStopped',
+    cb: () => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const TextifyNative = registerPlugin<TextifyNativePluginInterface>('TextifyNative');
@@ -125,6 +141,66 @@ export async function syncNativeStatusBar(dark: boolean): Promise<void> {
   } catch {
     // Ignore
   }
+}
+
+export async function setNativeKeepAlive(enabled: boolean): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.setKeepAliveEnabled({ enabled });
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function isBatteryUnrestricted(): Promise<boolean> {
+  try {
+    if (isNativeAndroid()) {
+      const res = await TextifyNative.isIgnoringBatteryOptimizations();
+      return Boolean(res?.ignoring);
+    }
+  } catch {
+    // Ignore
+  }
+  return true;
+}
+
+export async function requestBatteryUnrestricted(): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.requestIgnoreBatteryOptimizations();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function startNativeScreenShare(): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  const res = await TextifyNative.startScreenShare();
+  return Boolean(res?.started);
+}
+
+export async function stopNativeScreenShare(): Promise<void> {
+  if (!isNativeAndroid()) return;
+  await TextifyNative.stopScreenShare().catch(() => {});
+}
+
+export async function listenNativeScreenShare(handlers: {
+  onFrame: (dataUrl: string) => void;
+  onStopped: () => void;
+}): Promise<() => void> {
+  if (!isNativeAndroid()) return () => {};
+  const h1 = await TextifyNative.addListener('screenFrame', (ev) => {
+    if (ev?.data) handlers.onFrame(ev.data);
+  });
+  const h2 = await TextifyNative.addListener('screenStopped', () => {
+    handlers.onStopped();
+  });
+  return () => {
+    void h1.remove();
+    void h2.remove();
+  };
 }
 
 export const SUPPORT_EMAIL = 'anupsoni.in@gmail.com';
