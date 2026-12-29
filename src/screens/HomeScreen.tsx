@@ -30,6 +30,7 @@ interface HomeScreenProps {
   welcomeDismissed: boolean;
   onDismissWelcome: () => void;
   onOpenChat: (chatId: string) => void;
+  onOpenFriendProfile?: (chatId: string) => void;
   onOpenCallDetails: (callId: string) => void;
   onStartCall: (contact: {
     contactId: string;
@@ -54,6 +55,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   welcomeDismissed,
   onDismissWelcome,
   onOpenChat,
+  onOpenFriendProfile,
   onOpenCallDetails,
   onStartCall,
   onOpenSettings,
@@ -328,13 +330,32 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         onClick={() => onOpenChat(chat.id)}
                         className="w-full flex items-center gap-3.5 py-3.5 text-left rounded-xl hover:bg-[var(--bg-card)]/70 px-1.5 -mx-1.5 pressable"
                       >
-                        <Avatar
-                          src={chat.avatar}
-                          name={chat.name}
-                          size={52}
-                          isGroup={chat.isGroup}
-                          online={chat.online && !chat.isGroup}
-                        />
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`View ${chat.name}'s profile`}
+                          onClick={(e) => {
+                            if (onOpenFriendProfile) {
+                              e.stopPropagation();
+                              onOpenFriendProfile(chat.id);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if ((e.key === 'Enter' || e.key === ' ') && onOpenFriendProfile) {
+                              e.stopPropagation();
+                              onOpenFriendProfile(chat.id);
+                            }
+                          }}
+                          className="shrink-0 rounded-full"
+                        >
+                          <Avatar
+                            src={chat.avatar}
+                            name={chat.name}
+                            size={52}
+                            isGroup={chat.isGroup}
+                            online={chat.online && !chat.isGroup}
+                          />
+                        </span>
 
                         <div className="min-w-0 flex-1">
                           <div className="flex items-baseline justify-between gap-2">
