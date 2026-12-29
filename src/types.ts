@@ -59,6 +59,10 @@ export interface ChatThread {
   avatar?: string;
   isGroup: boolean;
   memberCount?: number;
+  groupDescription?: string;
+  admins?: string[];
+  memberProfiles?: ParticipantProfile[];
+  createdBy?: string;
   online: boolean;
   lastSeen: string;
   unreadCount: number;

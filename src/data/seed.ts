@@ -1,6 +1,6 @@
 import type { TextifyState } from '../types';
 
-export const APP_VERSION = '1.0.5';
+export const APP_VERSION = '1.0.6';
 
 /**
  * Clean default local preferences state.

@@ -18,6 +18,7 @@ interface TextifyNativePluginInterface {
     vibrate?: boolean;
   }) => Promise<{ shown: boolean; reason?: string }>;
   consumePendingChatId: () => Promise<{ chatId: string }>;
+  setStatusBarStyle: (opts: { dark: boolean }) => Promise<void>;
   openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
 }
 
@@ -114,6 +115,16 @@ export async function consumePendingNotificationChatId(): Promise<string> {
     // Ignore
   }
   return '';
+}
+
+export async function syncNativeStatusBar(dark: boolean): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.setStatusBarStyle({ dark });
+    }
+  } catch {
+    // Ignore
+  }
 }
 
 export const SUPPORT_EMAIL = 'anupsoni.in@gmail.com';

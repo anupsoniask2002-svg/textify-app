@@ -36,31 +36,28 @@ for folder, sz in {
     os.makedirs(d, exist_ok=True)
     fg = Image.new("RGBA", (sz, sz), (255, 251, 246, 255))
     inner = int(sz * 0.68)
-    resized = im.resize((inner, inner), Image.Resampling.LANCZOS)
-    off = (sz - inner) // 2
-    fg.paste(resized, (off, off), resized)
+    resized = im.copy()
+    resized.thumbnail((inner, inner), Image.Resampling.LANCZOS)
+    fg.paste(resized, ((sz - resized.width) // 2, (sz - resized.height) // 2), resized)
     fg.save(os.path.join(d, "ic_launcher_foreground.png"), "PNG")
 
-# Replace EVERY default Capacitor blue-X splash.png with Textify's warm cream launch screen!
+# Replace EVERY default Capacitor splash.png with PURE SOLID CREAM (#FFFBF6).
+# The centered, unstretched Textify logo is rendered by res/drawable/splash_layer.xml
+# (using fixed dp dimensions + gravity="center") so it is NEVER squeezed on any aspect ratio!
 splash_files = list(Path(res_dir).rglob("splash.png"))
 for sp in splash_files:
-    try:
-        with Image.open(sp) as old_im:
-            w, h = old_im.size
-    except Exception:
-        w, h = 480, 800
-    canvas = Image.new("RGBA", (w, h), (255, 251, 246, 255))
-    logo_sz = max(72, int(min(w, h) * 0.28))
-    logo = im.resize((logo_sz, logo_sz), Image.Resampling.LANCZOS)
-    canvas.paste(logo, ((w - logo_sz) // 2, (h - logo_sz) // 2), logo)
-    canvas.convert("RGB").save(sp, "PNG")
+    canvas = Image.new("RGB", (64, 64), (255, 251, 246))
+    canvas.save(sp, "PNG")
 
-# Dedicated Android 12+ centered splash icon (288x288 transparent canvas with safe-zone logo)
+# Dedicated Android 12+ & layer-list splash icon (288x288 transparent canvas, strict aspect ratio)
 s_icon = Image.new("RGBA", (288, 288), (0, 0, 0, 0))
 inner_s = 168
-logo_s = im.resize((inner_s, inner_s), Image.Resampling.LANCZOS)
-s_icon.paste(logo_s, ((288 - inner_s) // 2, (288 - inner_s) // 2), logo_s)
+logo_s = im.copy()
+logo_s.thumbnail((inner_s, inner_s), Image.Resampling.LANCZOS)
+s_icon.paste(logo_s, ((288 - logo_s.width) // 2, (288 - logo_s.height) // 2), logo_s)
 os.makedirs(os.path.join(res_dir, "drawable"), exist_ok=True)
 s_icon.save(os.path.join(res_dir, "drawable", "splash_logo_textify.png"), "PNG")
 
-print(f"Generated Textify icons and replaced {len(splash_files)} Capacitor splash.png files.")
+print(
+    f"Generated Textify icons (aspect={im.size}), solid-cream {len(splash_files)} splash.png fallbacks, and splash_logo_textify.png ({logo_s.size})."
+)

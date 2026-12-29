@@ -5,6 +5,11 @@ interface TextifyLogoProps {
   className?: string;
 }
 
+/**
+ * Exact vector recreation of the uploaded Textify brand mark:
+ * Rear rounded warm-orange bubble offset upper-right + white gap +
+ * front deep-espresso outlined speech bubble with tail and 3 dots.
+ */
 export const TextifyLogo: React.FC<TextifyLogoProps> = ({ size = 32, className = '' }) => {
   return (
     <svg
@@ -15,10 +20,12 @@ export const TextifyLogo: React.FC<TextifyLogoProps> = ({ size = 32, className =
       aria-hidden="true"
       className={className}
     >
+      {/* Rear warm orange speech bubble silhouette */}
       <path
         d="M42 18C42 8.059 50.059 0 60 0H84C97.255 0 108 10.745 108 24V40C108 51.345 100.129 60.854 89.55 63.368C89.847 61.622 90 59.829 90 58V48C90 29.222 74.778 14 56 14H42.34C42.115 15.3 42 16.636 42 18Z"
         fill="#F59638"
       />
+      {/* Front deep-espresso outlined speech bubble with subtle bottom-left tail */}
       <path
         d="M36 22H55C69.359 22 81 33.641 81 48V53C81 67.359 69.359 79 55 79H29.2L12.6 90.2C10.22 91.81 7 90.1 7 87.23V51C7 34.984 19.984 22 36 22Z"
         fill="var(--bg-surface, #FFFFFF)"
@@ -27,6 +34,7 @@ export const TextifyLogo: React.FC<TextifyLogoProps> = ({ size = 32, className =
         strokeLinejoin="round"
         strokeLinecap="round"
       />
+      {/* Three rounded dots */}
       <circle cx="28" cy="50.5" r="5" fill="var(--ink-brand, #501B00)" />
       <circle cx="44" cy="50.5" r="5" fill="var(--ink-brand, #501B00)" />
       <circle cx="60" cy="50.5" r="5" fill="var(--ink-brand, #501B00)" />
@@ -34,6 +42,9 @@ export const TextifyLogo: React.FC<TextifyLogoProps> = ({ size = 32, className =
   );
 };
 
+/**
+ * Top-left and bottom-right sweeping organic peach waves matching the Splash Screen.
+ */
 export const SplashWaves: React.FC = () => (
   <>
     <svg
@@ -71,6 +82,9 @@ export const SplashWaves: React.FC = () => (
   </>
 );
 
+/**
+ * Full-width layered bottom peach waves matching the active Call UI.
+ */
 export const CallWaves: React.FC = () => (
   <>
     <svg
@@ -109,6 +123,9 @@ export const CallWaves: React.FC = () => (
   </>
 );
 
+/**
+ * Subtle organic peach diagonal ribbons used as the Chat screen wallpaper.
+ */
 export const ChatWallpaperWaves: React.FC = () => (
   <svg
     aria-hidden="true"
@@ -129,6 +146,49 @@ export const ChatWallpaperWaves: React.FC = () => (
       d="M190 -20C240 60 330 80 440 40V-20H190Z"
       fill="var(--bg-wave-soft)"
       fillOpacity="0.7"
+    />
+  </svg>
+);
+
+/**
+ * Warm organic layered wave wallpaper for the Home screen so it feels rich
+ * and cohesive with the Textify splash and chat screens even with few chats.
+ */
+export const HomeWallpaperWaves: React.FC = () => (
+  <svg
+    aria-hidden="true"
+    className="pointer-events-none absolute inset-0 w-full h-full"
+    viewBox="0 0 420 860"
+    preserveAspectRatio="xMidYMid slice"
+    fill="none"
+  >
+    {/* Subtle top-right peach accent wave */}
+    <path
+      d="M200 -10C240 58 318 72 376 112C402 130 418 148 430 162V-10H200Z"
+      fill="var(--bg-wave-soft)"
+      fillOpacity="0.95"
+    />
+    {/* Flowing mid-screen ribbon */}
+    <path
+      d="M-30 330C68 278 164 388 286 346C358 320 402 272 450 288V446C378 424 304 494 202 472C94 448 24 504 -30 468V330Z"
+      fill="var(--bg-wave-soft)"
+      fillOpacity="0.82"
+    />
+    {/* Layered warm bottom corner waves matching Textify Splash */}
+    <path
+      d="M-20 690C58 654 128 708 214 686C306 662 358 584 440 548V880H-20V690Z"
+      fill="var(--bg-wave-soft)"
+      fillOpacity="0.95"
+    />
+    <path
+      d="M-20 778C78 738 172 790 264 748C334 716 384 656 440 628V880H-20V778Z"
+      fill="var(--bg-wave-warm)"
+      fillOpacity="0.34"
+    />
+    <path
+      d="M150 880C226 822 318 812 440 724V880H150Z"
+      fill="var(--bg-wave-warm)"
+      fillOpacity="0.45"
     />
   </svg>
 );
