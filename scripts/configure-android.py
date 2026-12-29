@@ -61,6 +61,41 @@ stat_icon.write_text(
 """
 )
 
+# 3b. Android 12+ native launch splash theme (#FFFBF6 + Textify logo, zero blue Capacitor X!)
+styles_v31 = Path("android/app/src/main/res/values-v31/styles.xml")
+styles_v31.parent.mkdir(parents=True, exist_ok=True)
+styles_v31.write_text(
+    """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:background">@drawable/splash</item>
+        <item name="android:windowBackground">#FFFBF6</item>
+        <item name="android:windowSplashScreenBackground">#FFFBF6</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo_textify</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#FFFBF6</item>
+        <item name="android:statusBarColor">#FFFBF6</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
+"""
+)
+
+styles_xml = Path("android/app/src/main/res/values/styles.xml")
+if styles_xml.exists():
+    s_txt = styles_xml.read_text()
+    if "windowSplashScreenBackground" not in s_txt and "</style>" in s_txt:
+        if 'name="AppTheme.NoActionBarLaunch"' in s_txt:
+            target = '<item name="android:background">@drawable/splash</item>'
+            repl = (
+                '<item name="android:background">@drawable/splash</item>\n'
+                '        <item name="android:windowBackground">#FFFBF6</item>\n'
+                '        <item name="android:statusBarColor">#FFFBF6</item>\n'
+                '        <item name="android:windowLightStatusBar">true</item>'
+            )
+            if target in s_txt:
+                s_txt = s_txt.replace(target, repl, 1)
+                styles_xml.write_text(s_txt)
+
 # 4. Official Capacitor Plugin registered BEFORE super.onCreate() — zero load race!
 plugin_java = Path("android/app/src/main/java/com/textify/app/TextifyNativePlugin.java")
 plugin_java.write_text(
@@ -449,4 +484,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured AndroidManifest.xml, ic_stat_textify.xml, TextifyNativePlugin.java, and MainActivity.java (v1.0.4)")
+print("Configured AndroidManifest.xml, styles-v31, ic_stat_textify.xml, TextifyNativePlugin.java, and MainActivity.java (v1.0.5)")

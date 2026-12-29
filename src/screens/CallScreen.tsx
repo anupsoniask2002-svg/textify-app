@@ -4,6 +4,8 @@ import {
   Lock,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
   MoreVertical,
   PhoneOff,
   SignalHigh,
@@ -27,6 +29,7 @@ interface CallScreenProps {
   onToggleSpeaker: () => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
+  onToggleScreenShare: () => void;
   onAddParticipant: (name: string) => void;
   onEndCall: () => void;
   onToast: (msg: string) => void;
@@ -41,21 +44,27 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   onToggleSpeaker,
   onToggleMute,
   onToggleCamera,
+  onToggleScreenShare,
   onAddParticipant,
   onEndCall,
   onToast,
 }) => {
   const [addOpen, setAddOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
 
+  const hasRemoteVideo = Boolean(remoteStream?.getVideoTracks().some((t) => t.readyState === 'live'));
+  const isVideoLayout = call.type === 'video' || hasRemoteVideo || Boolean(call.screenSharing);
+
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
+      void localVideoRef.current.play().catch(() => {});
     }
-  }, [localStream, call.cameraOn]);
+  }, [localStream, call.cameraOn, isVideoLayout]);
 
   useEffect(() => {
     if (remoteStream) {
@@ -68,9 +77,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         void remoteAudioRef.current.play().catch(() => {});
       }
     }
-  }, [remoteStream]);
-
-  const isVideoActive = call.type === 'video' && (Boolean(remoteStream) || Boolean(localStream));
+  }, [remoteStream, hasRemoteVideo]);
 
   const availableContacts = contacts.filter(
     (c) =>
@@ -80,48 +87,209 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       !call.participants.includes(c.name)
   );
 
-  return (
-    <div className="absolute inset-0 z-40 flex flex-col bg-[var(--bg-app)] overflow-hidden select-none">
-      {/* Hidden audio element for live WebRTC voice */}
-      <audio ref={remoteAudioRef} autoPlay playsInline />
+  // Clean unobstructed VIDEO / SCREEN-SHARE layout (tap video to hide/show controls!)
+  if (isVideoLayout) {
+    return (
+      <div
+        className="absolute inset-0 z-40 flex flex-col bg-[#140F0C] overflow-hidden select-none"
+        onClick={() => setControlsVisible((v) => !v)}
+      >
+        <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      {/* Fullscreen remote video if live video call */}
-      {isVideoActive && (
         <video
           ref={remoteVideoRef}
           autoPlay
           playsInline
-          className="absolute inset-0 w-full h-full object-cover z-0 bg-[#1a130f]"
+          className="absolute inset-0 w-full h-full object-cover z-0"
         />
-      )}
 
-      {!isVideoActive && <CallWaves />}
+        {/* Compact Local PiP tucked cleanly in corner */}
+        {call.type === 'video' && localStream && call.cameraOn && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute right-3.5 top-20 z-20 w-[84px] h-[120px] rounded-2xl overflow-hidden ring-2 ring-white/75 shadow-xl bg-black"
+          >
+            <video
+              ref={localVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full h-full object-cover scale-x-[-1]"
+            />
+          </div>
+        )}
 
-      {/* Local PiP preview for Video Call */}
-      {call.type === 'video' && localStream && call.cameraOn && (
-        <div className="absolute right-4 top-24 z-30 w-24 h-36 rounded-2xl overflow-hidden ring-2 ring-white/80 shadow-xl bg-black">
-          <video
-            ref={localVideoRef}
-            autoPlay
-            playsInline
-            muted
-            className="w-full h-full object-cover scale-x-[-1]"
-          />
-        </div>
-      )}
+        {/* Slim Top Overlay Bar (auto-toggles on tap) */}
+        <header
+          onClick={(e) => e.stopPropagation()}
+          className={`relative z-30 safe-top px-3 pb-3 flex items-center justify-between bg-gradient-to-b from-black/60 to-transparent transition-opacity duration-200 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={onMinimize}
+            className="w-10 h-10 rounded-full bg-black/35 text-white flex items-center justify-center backdrop-blur-sm pressable"
+            aria-label="Minimize call"
+          >
+            <ChevronDown size={23} strokeWidth={2.2} />
+          </button>
 
-      {/* Top Bar */}
-      <header
-        className={`relative z-20 safe-top px-3 pb-2 flex items-center justify-between shrink-0 ${
-          isVideoActive ? 'bg-gradient-to-b from-black/55 to-transparent text-white' : ''
-        }`}
-      >
+          <div className="flex flex-col items-center rounded-full bg-black/40 px-4 py-1.5 backdrop-blur-md">
+            <span className="text-[14px] font-bold text-white leading-tight max-w-[180px] truncate">
+              {call.contactName}
+            </span>
+            <span className="text-[11px] font-semibold text-white/85 tabular-nums flex items-center gap-1">
+              <SignalHigh
+                size={11}
+                className={call.phase === 'ringing' ? 'text-[var(--accent)]' : 'text-[var(--online)]'}
+              />
+              {call.screenSharing
+                ? 'Sharing screen'
+                : call.phase === 'ringing'
+                  ? 'Calling…'
+                  : formatDurationCallClock(call.elapsedSec)}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAddOpen(true)}
+            className="w-10 h-10 rounded-full bg-black/35 text-white flex items-center justify-center backdrop-blur-sm pressable"
+            aria-label="Add to call"
+          >
+            <UserPlus size={18} />
+          </button>
+        </header>
+
+        {/* Spacer leaves entire center video completely clear */}
+        <div className="flex-1" />
+
+        {/* Sleek Single-Row Bottom Glass Control Dock */}
+        <footer
+          onClick={(e) => e.stopPropagation()}
+          className={`relative z-30 safe-bottom pb-5 flex justify-center transition-opacity duration-200 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="inline-flex items-center gap-3 rounded-full bg-black/55 px-4 py-2.5 backdrop-blur-md ring-1 ring-white/15 shadow-2xl">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={call.muted ? 'Unmute' : 'Mute'}
+              className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors pressable ${
+                call.muted ? 'bg-white text-[#24160E]' : 'bg-white/20 text-white'
+              }`}
+            >
+              {call.muted ? <MicOff size={20} /> : <Mic size={20} />}
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleCamera}
+              aria-label={call.cameraOn ? 'Turn camera off' : 'Turn camera on'}
+              className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors pressable ${
+                !call.cameraOn ? 'bg-white text-[#24160E]' : 'bg-white/20 text-white'
+              }`}
+            >
+              {call.cameraOn ? <Video size={20} /> : <VideoOff size={20} />}
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleScreenShare}
+              aria-label={call.screenSharing ? 'Stop screen share' : 'Share screen'}
+              className={`flex h-12 w-12 items-center justify-center rounded-full transition-colors pressable ${
+                call.screenSharing ? 'bg-[var(--accent)] text-white' : 'bg-white/20 text-white'
+              }`}
+            >
+              {call.screenSharing ? <MonitorOff size={20} /> : <MonitorUp size={20} />}
+            </button>
+
+            <button
+              type="button"
+              onClick={onEndCall}
+              aria-label="End call"
+              className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--call-end)] text-white shadow-lg pressable"
+            >
+              <PhoneOff size={21} strokeWidth={2.3} />
+            </button>
+          </div>
+        </footer>
+
+        {addOpen && (
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setAddOpen(false);
+            }}
+            className="absolute inset-0 z-50 flex items-end justify-center bg-black/40 backdrop-blur-[2px]"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full rounded-t-3xl bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
+            >
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="text-[17px] font-bold text-[var(--ink-brand)]">Add to call</h2>
+                <button
+                  type="button"
+                  onClick={() => setAddOpen(false)}
+                  className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-[var(--bg-peach)]"
+                  aria-label="Close participant picker"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              {availableContacts.length === 0 ? (
+                <p className="py-5 text-center text-[13.5px] text-[var(--ink-muted)]">
+                  No additional friends available right now.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[var(--border-subtle)]">
+                  {availableContacts.map((c) => (
+                    <li key={c.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAddParticipant(c.name);
+                          setAddOpen(false);
+                          onToast(`${c.name} added to call`);
+                        }}
+                        className="flex w-full items-center gap-3 py-3 px-1 rounded-xl hover:bg-[var(--bg-card)] pressable"
+                      >
+                        <Avatar src={c.avatar} name={c.name} size={42} />
+                        <div className="text-left flex-1 min-w-0">
+                          <div className="text-[15px] font-bold text-[var(--ink-primary)] truncate">
+                            {c.name}
+                          </div>
+                          <div className="text-[12.5px] text-[var(--ink-muted)]">{c.handle}</div>
+                        </div>
+                        <span className="rounded-full bg-[var(--bg-peach)] px-3 py-1 text-[12px] font-bold text-[var(--ink-brand)]">
+                          Add
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Spacious Warm VOICE Call Layout (with Screen Share button!)
+  return (
+    <div className="absolute inset-0 z-40 flex flex-col bg-[var(--bg-app)] overflow-hidden select-none">
+      <audio ref={remoteAudioRef} autoPlay playsInline />
+      <CallWaves />
+
+      <header className="relative z-20 safe-top px-3 pb-2 flex items-center justify-between shrink-0">
         <button
           type="button"
           onClick={onMinimize}
-          className={`w-11 h-11 rounded-full flex items-center justify-center pressable ${
-            isVideoActive ? 'text-white hover:bg-white/20' : 'text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]'
-          }`}
+          className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
           aria-label="Minimize call"
         >
           <ChevronDown size={26} strokeWidth={2.2} />
@@ -130,23 +298,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         <div className="flex flex-col items-center">
           <div className="flex items-center gap-2">
             <TextifyLogo size={26} />
-            <span
-              className={`text-[19px] font-extrabold tracking-[-0.025em] ${
-                isVideoActive ? 'text-white' : 'text-[var(--ink-brand)]'
-              }`}
-            >
+            <span className="text-[19px] font-extrabold tracking-[-0.025em] text-[var(--ink-brand)]">
               Textify
             </span>
           </div>
-          <div
-            className={`mt-0.5 flex items-center gap-1 text-[11.5px] font-medium ${
-              isVideoActive ? 'text-white/85' : 'text-[var(--ink-secondary)]'
-            }`}
-          >
+          <div className="mt-0.5 flex items-center gap-1 text-[11.5px] font-medium text-[var(--ink-secondary)]">
             <Lock size={11} strokeWidth={2.2} aria-hidden="true" />
-            <span>
-              {call.isLiveWebRtc ? 'End-to-end encrypted · WebRTC' : 'End-to-end encrypted'}
-            </span>
+            <span>End-to-end encrypted</span>
           </div>
         </div>
 
@@ -154,9 +312,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
-            className={`w-11 h-11 rounded-full flex items-center justify-center pressable ${
-              isVideoActive ? 'text-white hover:bg-white/20' : 'text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]'
-            }`}
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
             aria-label="Call options"
             aria-expanded={menuOpen}
           >
@@ -179,24 +335,12 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                   role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
-                    onToggleCamera();
+                    onToggleScreenShare();
                   }}
                   className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
                 >
-                  {call.cameraOn ? <VideoOff size={15} /> : <Video size={15} />}
-                  <span>{call.cameraOn ? 'Turn camera off' : 'Turn camera on'}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onToast(call.isLiveWebRtc ? 'Live WebRTC over Firestore' : 'Audio preview');
-                  }}
-                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <SignalHigh size={15} className="text-[var(--online)]" />
-                  <span>{call.isLiveWebRtc ? 'P2P Direct Active' : 'Local preview'}</span>
+                  <MonitorUp size={15} />
+                  <span>{call.screenSharing ? 'Stop sharing' : 'Share screen'}</span>
                 </button>
               </div>
             </>
@@ -204,52 +348,27 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         </div>
       </header>
 
-      {/* Center Caller Identity */}
       <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 -mt-4">
-        {!isVideoActive && (
-          <div className="relative flex items-center justify-center">
-            <span
-              aria-hidden="true"
-              className="call-halo absolute inset-0 rounded-full bg-[var(--bg-peach-strong)]"
-              style={{ margin: -12 }}
-            />
-            <div className="relative rounded-full p-2 bg-[var(--bg-surface)] ring-2 ring-[var(--bg-peach-strong)] shadow-md">
-              <Avatar src={call.avatar} name={call.contactName} size={172} />
-            </div>
+        <div className="relative flex items-center justify-center">
+          <span
+            aria-hidden="true"
+            className="call-halo absolute inset-0 rounded-full bg-[var(--bg-peach-strong)]"
+            style={{ margin: -12 }}
+          />
+          <div className="relative rounded-full p-2 bg-[var(--bg-surface)] ring-2 ring-[var(--bg-peach-strong)] shadow-md">
+            <Avatar src={call.avatar} name={call.contactName} size={164} />
           </div>
-        )}
+        </div>
 
-        <h1
-          className={`text-[36px] leading-tight font-extrabold tracking-[-0.03em] text-center ${
-            isVideoActive ? 'mt-auto text-white drop-shadow' : 'mt-7 text-[var(--ink-brand)]'
-          }`}
-        >
+        <h1 className="mt-7 text-[34px] leading-tight font-extrabold tracking-[-0.03em] text-center text-[var(--ink-brand)]">
           {call.contactName}
         </h1>
 
-        <p
-          className={`mt-1 text-[17px] font-medium ${
-            isVideoActive ? 'text-white/85 drop-shadow' : 'text-[var(--ink-secondary)]'
-          }`}
-        >
-          {call.type === 'video' ? (call.cameraOn ? 'Video Call' : 'Video Call · Cam off') : 'Voice Call'}
+        <p className="mt-1 text-[16px] font-medium text-[var(--ink-secondary)]">
+          Voice Call
         </p>
 
-        {call.participants.length > 0 && (
-          <div className="mt-2.5 flex flex-wrap justify-center gap-1.5">
-            {call.participants.map((p) => (
-              <span
-                key={p}
-                className="rounded-full bg-[var(--bg-peach)] px-3 py-0.5 text-[12px] font-semibold text-[var(--ink-brand)]"
-              >
-                + {p}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* Signal bars + live tabular timer pill */}
-        <div className="mt-5 inline-flex items-center gap-2.5 rounded-full bg-[var(--bg-peach)]/95 px-5 py-2 shadow-xs">
+        <div className="mt-4 inline-flex items-center gap-2.5 rounded-full bg-[var(--bg-peach)]/95 px-5 py-2 shadow-xs">
           <SignalHigh
             size={20}
             strokeWidth={2.6}
@@ -257,90 +376,78 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             aria-hidden="true"
           />
           <span className="text-[19px] font-semibold tracking-[0.02em] text-[var(--ink-primary)] tabular-nums">
-            {call.phase === 'ringing'
-              ? 'Calling…'
-              : formatDurationCallClock(call.elapsedSec)}
+            {call.phase === 'ringing' ? 'Calling…' : formatDurationCallClock(call.elapsedSec)}
           </span>
         </div>
 
-        {/* Action Tiles */}
-        <div className="mt-10 grid grid-cols-3 gap-5 w-full max-w-[300px]">
+        <div className="mt-9 grid grid-cols-4 gap-3 w-full max-w-[336px]">
           <button
             type="button"
-            onClick={call.type === 'video' ? onToggleCamera : onToggleSpeaker}
-            aria-pressed={call.type === 'video' ? !call.cameraOn : call.speaker}
-            className="flex flex-col items-center gap-2 pressable"
+            onClick={onToggleSpeaker}
+            aria-pressed={call.speaker}
+            className="flex flex-col items-center gap-1.5 pressable"
           >
             <span
-              className={`flex h-[68px] w-[68px] items-center justify-center rounded-[22px] transition-colors ${
-                (call.type === 'video' ? !call.cameraOn : call.speaker)
-                  ? 'bg-[var(--bg-peach-strong)] text-[var(--ink-brand)] shadow-xs'
+              className={`flex h-[60px] w-[60px] items-center justify-center rounded-[20px] transition-colors ${
+                call.speaker
+                  ? 'bg-[var(--bg-peach-strong)] text-[var(--ink-brand)]'
                   : 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)]'
               }`}
             >
-              {call.type === 'video' ? (
-                call.cameraOn ? <Video size={26} strokeWidth={2} /> : <VideoOff size={26} strokeWidth={2} />
-              ) : (
-                <Volume2 size={26} strokeWidth={2} />
-              )}
+              <Volume2 size={23} strokeWidth={2} />
             </span>
-            <span
-              className={`text-[13.5px] font-semibold ${
-                isVideoActive ? 'text-white drop-shadow' : 'text-[var(--ink-primary)]'
-              }`}
-            >
-              {call.type === 'video' ? 'Camera' : 'Speaker'}
-            </span>
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">Speaker</span>
           </button>
 
           <button
             type="button"
             onClick={onToggleMute}
             aria-pressed={call.muted}
-            className="flex flex-col items-center gap-2 pressable"
+            className="flex flex-col items-center gap-1.5 pressable"
           >
             <span
-              className={`flex h-[68px] w-[68px] items-center justify-center rounded-[22px] transition-colors ${
+              className={`flex h-[60px] w-[60px] items-center justify-center rounded-[20px] transition-colors ${
                 call.muted
-                  ? 'bg-[var(--bg-peach-strong)] text-[var(--ink-brand)] shadow-xs'
+                  ? 'bg-[var(--bg-peach-strong)] text-[var(--ink-brand)]'
                   : 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)]'
               }`}
             >
-              {call.muted ? (
-                <MicOff size={25} strokeWidth={2} />
-              ) : (
-                <Mic size={25} strokeWidth={2} />
-              )}
+              {call.muted ? <MicOff size={23} strokeWidth={2} /> : <Mic size={23} strokeWidth={2} />}
             </span>
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">Mute</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleScreenShare}
+            aria-pressed={Boolean(call.screenSharing)}
+            className="flex flex-col items-center gap-1.5 pressable"
+          >
             <span
-              className={`text-[13.5px] font-semibold ${
-                isVideoActive ? 'text-white drop-shadow' : 'text-[var(--ink-primary)]'
+              className={`flex h-[60px] w-[60px] items-center justify-center rounded-[20px] transition-colors ${
+                call.screenSharing
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)]'
               }`}
             >
-              Mute
+              {call.screenSharing ? <MonitorOff size={22} /> : <MonitorUp size={22} />}
             </span>
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">Share</span>
           </button>
 
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="flex flex-col items-center gap-2 pressable"
+            className="flex flex-col items-center gap-1.5 pressable"
           >
-            <span className="flex h-[68px] w-[68px] items-center justify-center rounded-[22px] bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)]">
-              <UserPlus size={25} strokeWidth={2} />
+            <span className="flex h-[60px] w-[60px] items-center justify-center rounded-[20px] bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-soft)] ring-1 ring-[var(--border-subtle)]">
+              <UserPlus size={22} strokeWidth={2} />
             </span>
-            <span
-              className={`text-[13.5px] font-semibold ${
-                isVideoActive ? 'text-white drop-shadow' : 'text-[var(--ink-primary)]'
-              }`}
-            >
-              Add Call
-            </span>
+            <span className="text-[12px] font-semibold text-[var(--ink-primary)]">Add</span>
           </button>
         </div>
       </main>
 
-      {/* Bottom End Call Button */}
       <footer className="relative z-10 safe-bottom pb-9 pt-4 flex flex-col items-center shrink-0">
         <button
           type="button"
@@ -352,14 +459,17 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         </button>
       </footer>
 
-      {/* Add Call Participant Sheet */}
       {addOpen && (
-        <div className="absolute inset-0 z-50 flex items-end justify-center bg-black/30 backdrop-blur-[2px]">
-          <div className="w-full rounded-t-3xl bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom">
+        <div
+          onClick={() => setAddOpen(false)}
+          className="absolute inset-0 z-50 flex items-end justify-center bg-black/30 backdrop-blur-[2px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-3xl bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom"
+          >
             <div className="flex items-center justify-between mb-3">
-              <h2 className="text-[17px] font-bold text-[var(--ink-brand)]">
-                Add to call
-              </h2>
+              <h2 className="text-[17px] font-bold text-[var(--ink-brand)]">Add to call</h2>
               <button
                 type="button"
                 onClick={() => setAddOpen(false)}
@@ -391,9 +501,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
                         <div className="text-[15px] font-bold text-[var(--ink-primary)] truncate">
                           {c.name}
                         </div>
-                        <div className="text-[12.5px] text-[var(--ink-muted)]">
-                          {c.handle}
-                        </div>
+                        <div className="text-[12.5px] text-[var(--ink-muted)]">{c.handle}</div>
                       </div>
                       <span className="rounded-full bg-[var(--bg-peach)] px-3 py-1 text-[12px] font-bold text-[var(--ink-brand)]">
                         Add
