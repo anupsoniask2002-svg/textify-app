@@ -42,6 +42,7 @@ jobs:
           VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET || 'textify-9ba00.firebasestorage.app' }}
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID || '994795594431' }}
           VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID || '1:994795594431:web:4c297a4b80b88858c59c0a' }}
+          VITE_FCM_RELAY_URL: ${{ vars.VITE_FCM_RELAY_URL || '' }}
         run: pnpm build
 
       - name: Set up Java 21
@@ -67,6 +68,24 @@ jobs:
           rm -rf android
           npx cap add android
           python3 scripts/configure-android.py
+
+      - name: Inject google-services.json (required for FCM HTTP v1)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
+            echo "::error::GOOGLE_SERVICES_JSON secret is missing! Register com.textify.app in Firebase Console (textify-9ba00) and save google-services.json as GitHub Actions secret GOOGLE_SERVICES_JSON before building v1.1.0."
+            exit 1
+          fi
+          case "${GOOGLE_SERVICES_JSON}" in
+            \{*)
+              printf '%s' "${GOOGLE_SERVICES_JSON}" > android/app/google-services.json
+              ;;
+            *)
+              printf '%s' "${GOOGLE_SERVICES_JSON}" | base64 -d > android/app/google-services.json
+              ;;
+          esac
+          python3 -c "import json,sys; d=json.load(open('android/app/google-services.json')); pkgs=[c.get('client_info',{}).get('android_client_info',{}).get('package_name') for c in d.get('client',[])]; assert 'com.textify.app' in pkgs, f'Missing com.textify.app in google-services.json clients: {pkgs}'; print('Verified google-services.json for com.textify.app (project:', d.get('project_info',{}).get('project_id'), ')')"
 
       - name: Generate crisp Textify Android launcher icons from SVG
         run: |
@@ -114,12 +133,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.0.9 with APK & AAB
+      - name: Publish GitHub Release v1.1.0 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.9
-          name: Textify v1.0.9
-          body: "Textify v1.0.9 — WhatsApp-style Delete for me (any message, only on your phone) vs. Delete for everyone (only your own messages), end-to-end notification deduplication (strict Firestore message doc ID tracking + shared native SharedPreferences ring cache across JS and TextifyKeepAliveService + reverted-preview guard so one message never alerts twice), and smooth GPU-composited 60fps animations (GSAP staggered list entrances, sliding tab pill, bubble pop, sheet slide-up, modal pop, ring pulse, toast jump fix, and reduced-motion support)."
+          tag_name: v1.1.0
+          name: Textify v1.1.0
+          body: "Textify v1.1.0 — True WhatsApp-style FCM HTTP v1 push architecture (FirebaseMessagingService + WorkManager DeliveredReceiptWorker + Cloudflare Worker relay). Completely removes the persistent TextifyKeepAliveService, BootReceiver, and polling loop. Fixes offline send atomicity via writeBatch + persistent push retry queue, secures device tokens in owner-only users/{uid}/devices/{deviceId}, suppresses notifications only for the actively open chat, fixes cold-start notification-tap loading race, and documents Android Force Stop limitations."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
