@@ -50,6 +50,7 @@ interface ChatScreenProps {
   onTypingChange?: (chatId: string, isTyping: boolean) => void;
   peerTyping?: boolean;
   onToast: (msg: string) => void;
+  onRegisterBackHandler?: (handler: () => boolean) => () => void;
   hasMiniCallBar?: boolean;
 }
 
@@ -72,6 +73,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onTypingChange,
   peerTyping = false,
   onToast,
+  onRegisterBackHandler,
   hasMiniCallBar = false,
 }) => {
   const [draft, setDraft] = useState('');
@@ -130,6 +132,33 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [chat.messages.length]);
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    return onRegisterBackHandler(() => {
+      if (selectedMsg) {
+        setSelectedMsg(null);
+        return true;
+      }
+      if (pickerOpen) {
+        setPickerOpen(false);
+        return true;
+      }
+      if (attachOpen) {
+        setAttachOpen(false);
+        return true;
+      }
+      if (menuOpen) {
+        setMenuOpen(false);
+        return true;
+      }
+      if (confirmClear) {
+        setConfirmClear(false);
+        return true;
+      }
+      return false;
+    });
+  }, [onRegisterBackHandler, selectedMsg, pickerOpen, attachOpen, menuOpen, confirmClear]);
 
   useEffect(() => {
     if (!recording) {
@@ -352,12 +381,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     <div className="chat-enter relative flex w-full max-w-full min-w-0 flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
       {wallpaperEnabled && <ChatWallpaperWaves />}
 
-      {/* Chat Header */}
+      {/* Chat Header (backdrop blur on inner layer so no fixed/absolute popover is clipped) */}
       <header
         className={`relative z-20 ${
           hasMiniCallBar ? 'pt-2.5' : 'safe-top'
-        } flex items-center gap-2 px-2 pb-2.5 bg-[var(--bg-app)]/92 backdrop-blur-sm border-b border-[var(--border-subtle)]/70 shrink-0`}
+        } flex items-center gap-2 px-2 pb-2.5 border-b border-[var(--border-subtle)]/70 shrink-0`}
       >
+        <div
+          className="pointer-events-none absolute inset-0 bg-[var(--bg-app)]/92 backdrop-blur-sm -z-10"
+          aria-hidden="true"
+        />
         <button
           type="button"
           onClick={onBack}
@@ -447,70 +480,86 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <div className="relative shrink-0">
           <button
             type="button"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={() => {
+              setPickerOpen(false);
+              setAttachOpen(false);
+              setMenuOpen((v) => !v);
+            }}
             className="w-9 h-10 rounded-full flex items-center justify-center text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
             aria-label="Chat options"
             aria-expanded={menuOpen}
           >
             <MoreVertical size={19} strokeWidth={2} />
           </button>
-
-          {menuOpen && (
-            <>
-              <div
-                className="fixed inset-0 z-30"
-                onClick={() => setMenuOpen(false)}
-                aria-hidden="true"
-              />
-              <div
-                role="menu"
-                className="menu-pop absolute right-0 top-11 z-40 w-44 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onViewProfile();
-                  }}
-                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <UserRound size={15} />
-                  <span>View profile</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onViewCallInfo();
-                  }}
-                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <Phone size={15} />
-                  <span>Call info</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setConfirmClear(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--danger)] hover:bg-[var(--bg-danger-soft)]"
-                >
-                  <Trash2 size={15} />
-                  <span>Clear chat</span>
-                </button>
-              </div>
-            </>
-          )}
         </div>
       </header>
 
-      {/* Clear Chat Confirmation Bar */}
+      {/* Root-level click-outside backdrop & dropdown menu (never clipped by header) */}
+      {menuOpen && (
+        <>
+          <div
+            className="absolute inset-0 z-[35]"
+            onClick={() => setMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="menu"
+            style={{
+              top: hasMiniCallBar
+                ? '54px'
+                : 'calc(max(10px, env(safe-area-inset-top)) + 48px)',
+            }}
+            className="menu-pop absolute right-2 z-[40] w-44 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.16)] ring-1 ring-[var(--border-subtle)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onViewProfile();
+              }}
+              className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <UserRound size={15} />
+              <span>View profile</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onViewCallInfo();
+              }}
+              className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <Phone size={15} />
+              <span>Call info</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                setConfirmClear(true);
+              }}
+              className="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium text-[var(--danger)] hover:bg-[var(--bg-danger-soft)]"
+            >
+              <Trash2 size={15} />
+              <span>Clear chat</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Clear Chat Confirmation Bar + click-outside dismissal */}
       {confirmClear && (
-        <div className="relative z-20 flex items-center justify-between gap-2 px-4 py-2.5 bg-[var(--bg-danger-soft)] border-b border-[var(--border-subtle)]">
+        <>
+          <div
+            className="absolute inset-0 z-[24]"
+            onClick={() => setConfirmClear(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-[26] flex items-center justify-between gap-2 px-4 py-2.5 bg-[var(--bg-danger-soft)] border-b border-[var(--border-subtle)]">
           <span className="text-[12.5px] font-bold text-[var(--danger)]">
             Clear all messages in this chat?
           </span>
@@ -534,6 +583,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             </button>
           </div>
         </div>
+        </>
       )}
 
       {/* Selected Message Action Strip removed — replaced by WhatsApp-style hold bottom sheet below */}
@@ -738,6 +788,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <div ref={endRef} className="h-1" />
       </main>
 
+      {/* Tap anywhere outside Emoji/Sticker picker or Attach tray to close it immediately */}
+      {(pickerOpen || attachOpen) && (
+        <div
+          className="absolute inset-0 z-[25]"
+          onClick={() => {
+            setPickerOpen(false);
+            setAttachOpen(false);
+          }}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Composer + Trays wrapped above click-outside backdrop */}
+      <div className="relative z-30 shrink-0">
       {/* Emoji / Stickers / Custom Emoji Packs Picker */}
       {pickerOpen && (
         <EmojiStickerPicker
@@ -886,6 +950,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     handleSubmit();
                   }
                 }}
+                onFocus={() => {
+                  setPickerOpen(false);
+                  setAttachOpen(false);
+                }}
                 onBlur={stopTypingNow}
                 placeholder="Message…"
                 className="block w-full min-w-0 resize-none bg-transparent text-[15px] leading-[22px] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-0 m-0"
@@ -945,6 +1013,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         )}
       </form>
       )}
+      </div>
 
       {/* WhatsApp-style Hold Message Action Sheet (Delete for me vs. Delete for everyone) */}
       {selectedMsg && (() => {

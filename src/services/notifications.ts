@@ -1,13 +1,25 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import type { CallType } from '../types';
 
 /**
- * Native Android + Web bridge for Textify v1.1.0:
+ * Native Android + Web bridge for Textify v1.1.1:
  * - FCM HTTP v1 token registration, refresh listener, active-chat suppression & push prefs
+ * - Instant IncomingCallActivity handoff (consumePendingCall + cancelCallNotification)
+ * - Native device lock / biometric authentication (BiometricPrompt + KeyguardManager fallback)
  * - Notifications (8 channels respecting sound/vibrate toggles, shared notified_keys dedup)
  * - Direct Gmail support launcher
  * - Dynamic Light/Dark status bar icon contrast
  * - Native MediaProjection Screen Share (frames delivered to JS for WebRTC DataChannel)
  */
+
+export interface PendingCallPayload {
+  callId: string;
+  callerId: string;
+  callerName: string;
+  callerHandle: string;
+  type: CallType;
+  autoAccept: boolean;
+}
 
 interface TextifyNativePluginInterface {
   isNotificationsEnabled: () => Promise<{ enabled: boolean }>;
@@ -22,6 +34,21 @@ interface TextifyNativePluginInterface {
     vibrate?: boolean;
   }) => Promise<{ shown: boolean; reason?: string }>;
   consumePendingChatId: () => Promise<{ chatId: string }>;
+  consumePendingCall: () => Promise<{
+    hasCall: boolean;
+    callId?: string;
+    callerId?: string;
+    callerName?: string;
+    callerHandle?: string;
+    type?: string;
+    autoAccept?: boolean;
+  }>;
+  cancelCallNotification: () => Promise<void>;
+  canUseDeviceAuth: () => Promise<{ available: boolean }>;
+  authenticateDevice: (opts: {
+    title?: string;
+    subtitle?: string;
+  }) => Promise<{ ok: boolean; reason?: string }>;
   setStatusBarStyle: (opts: { dark: boolean }) => Promise<void>;
   openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
   startScreenShare: () => Promise<{ started: boolean }>;
@@ -63,6 +90,7 @@ const TextifyNative = registerPlugin<TextifyNativePluginInterface>('TextifyNativ
 declare global {
   interface Window {
     __textifyOpenChat?: (chatId: string) => void;
+    __textifyIncomingCall?: (payload: Partial<PendingCallPayload> & { callId?: string }) => void;
     __textifyResume?: () => void;
   }
 }
@@ -153,6 +181,64 @@ export async function consumePendingNotificationChatId(): Promise<string> {
     // Ignore
   }
   return '';
+}
+
+export async function consumePendingCall(): Promise<PendingCallPayload | null> {
+  try {
+    if (!isNativeAndroid()) return null;
+    const res = await TextifyNative.consumePendingCall();
+    if (res?.hasCall && res.callId) {
+      return {
+        callId: res.callId,
+        callerId: res.callerId || '',
+        callerName: res.callerName || 'Friend',
+        callerHandle: res.callerHandle || '@friend',
+        type: res.type === 'video' ? 'video' : 'voice',
+        autoAccept: Boolean(res.autoAccept),
+      };
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+export async function cancelNativeCallNotification(): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.cancelCallNotification();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function canUseNativeDeviceAuth(): Promise<boolean> {
+  try {
+    if (isNativeAndroid()) {
+      const res = await TextifyNative.canUseDeviceAuth();
+      return Boolean(res?.available);
+    }
+  } catch {
+    // Ignore
+  }
+  return false;
+}
+
+export async function authenticateNativeDevice(opts: {
+  title?: string;
+  subtitle?: string;
+}): Promise<{ ok: boolean; reason?: string }> {
+  if (!isNativeAndroid()) return { ok: false, reason: 'unavailable' };
+  try {
+    const res = await TextifyNative.authenticateDevice({
+      title: opts.title || 'Unlock Textify',
+      subtitle: opts.subtitle || 'Confirm your fingerprint, face, or phone PIN',
+    });
+    return { ok: Boolean(res?.ok), reason: res?.reason };
+  } catch {
+    return { ok: false, reason: 'failed' };
+  }
 }
 
 export async function syncNativeStatusBar(dark: boolean): Promise<void> {

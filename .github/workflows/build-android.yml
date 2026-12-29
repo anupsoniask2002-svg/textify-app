@@ -133,12 +133,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.0 with APK & AAB
+      - name: Publish GitHub Release v1.1.1 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: Textify v1.1.0
-          body: "Textify v1.1.0 — True WhatsApp-style FCM HTTP v1 push architecture (FirebaseMessagingService + WorkManager DeliveredReceiptWorker + Cloudflare Worker relay). Completely removes the persistent TextifyKeepAliveService, BootReceiver, and polling loop. Fixes offline send atomicity via writeBatch + persistent push retry queue, secures device tokens in owner-only users/{uid}/devices/{deviceId}, suppresses notifications only for the actively open chat, fixes cold-start notification-tap loading race, and documents Android Force Stop limitations."
+          tag_name: v1.1.1
+          name: Textify v1.1.1
+          body: "Textify v1.1.1 — Adds working App Lock (native Android BiometricPrompt/device PIN + 4-digit salted SHA-256 PIN fallback) and Two-Step Verification (protects Delete Account, Password Reset, and disabling security settings). Adds native IncomingCallActivity so incoming calls appear FIRST over the lock screen and before Splash/Home with Answer/Decline controls, live cancellation sync, and fast getCallById WebRTC answer. Fixes outside-tap & hardware Back dismissal everywhere (Emoji/Sticker picker, Attach tray, header dropdown menus trapped behind backdrop-blur containing blocks, and modals/sheets)."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

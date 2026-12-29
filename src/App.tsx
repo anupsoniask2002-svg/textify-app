@@ -12,6 +12,7 @@ import {
   deleteRemoteMessage,
   ensureUserProfile,
   findUserByQuery,
+  getCallById,
   isSignupInProgress,
   leaveGroupChat,
   loginWithEmail,
@@ -44,9 +45,12 @@ import {
   type LiveCallController,
 } from './services/firebaseService';
 import { loadLocalState, saveLocalState } from './services/storage';
+import { clearAllLockData } from './services/lock';
 import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUtils';
 import {
+  cancelNativeCallNotification,
   clearNativePushPrefs,
+  consumePendingCall,
   consumePendingNotificationChatId,
   getNativeFcmToken,
   isNativeAndroid,
@@ -56,6 +60,7 @@ import {
   showSystemNotification,
   syncNativePushPrefs,
   syncNativeStatusBar,
+  type PendingCallPayload,
 } from './services/notifications';
 import { clearPushQueue, flushPushQueue, isPushRelayConfigured } from './services/pushRelay';
 import type {
@@ -85,6 +90,7 @@ import { FriendProfileModal } from './components/FriendProfileModal';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { QrModal } from './components/QrScannerModal';
 import { ProfileEditModal } from './components/AppModals';
+import { LockScreen } from './components/LockScreen';
 import { Toast } from './components/Toast';
 
 export const App: React.FC = () => {
@@ -97,6 +103,8 @@ export const App: React.FC = () => {
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [emailVerified, setEmailVerified] = useState<boolean>(false);
+  const [appLocked, setAppLocked] = useState<boolean>(() => Boolean(initialLocal.settings.appLock));
+  const [connectingPendingCall, setConnectingPendingCall] = useState<PendingCallPayload | null>(null);
 
   const [route, setRoute] = useState<ScreenRoute>({ name: 'splash' });
   const [homeTab, setHomeTab] = useState<HomeTab>('chats');
@@ -138,6 +146,10 @@ export const App: React.FC = () => {
   const blockedIdsRef = useRef<string[]>(blockedIds);
   const settingsRef = useRef<AppSettings>(settings);
   const activeCallRef = useRef<ActiveCallSession | null>(activeCall);
+  const incomingCallRef = useRef<IncomingCallDoc | null>(incomingCall);
+  const nativeIncomingIdRef = useRef<string>('');
+  const connectingPendingCallRef = useRef<PendingCallPayload | null>(connectingPendingCall);
+  const screenBackHandlerRef = useRef<(() => boolean) | null>(null);
   const fcmInfoRef = useRef<{ token: string; deviceId: string } | null>(null);
   const nativeFcmActiveRef = useRef<boolean>(false);
   const chatsInitializedRef = useRef(false);
@@ -148,7 +160,18 @@ export const App: React.FC = () => {
   blockedIdsRef.current = blockedIds;
   settingsRef.current = settings;
   activeCallRef.current = activeCall;
+  incomingCallRef.current = incomingCall;
+  connectingPendingCallRef.current = connectingPendingCall;
   nativeFcmActiveRef.current = isNativeAndroid() && isPushRelayConfigured && fcmRegistered;
+
+  const registerBackHandler = useCallback((fn: () => boolean) => {
+    screenBackHandlerRef.current = fn;
+    return () => {
+      if (screenBackHandlerRef.current === fn) {
+        screenBackHandlerRef.current = null;
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => setToast(msg), []);
 
@@ -194,6 +217,17 @@ export const App: React.FC = () => {
   // Hardware Android Back button integration via MainActivity.java
   useEffect(() => {
     const handler = (): boolean => {
+      if (
+        profile &&
+        emailVerified &&
+        settings.appLock &&
+        appLocked &&
+        !incomingCall &&
+        !(activeCall && !activeCall.minimized) &&
+        !connectingPendingCall
+      ) {
+        return false;
+      }
       if (friendProfileChatId) {
         setFriendProfileChatId(null);
         return true;
@@ -214,6 +248,9 @@ export const App: React.FC = () => {
         setActiveCall((prev) => (prev ? { ...prev, minimized: true } : null));
         return true;
       }
+      if (screenBackHandlerRef.current?.()) {
+        return true;
+      }
       if (route.name === 'chat' || route.name === 'settings') {
         setRoute({ name: 'home' });
         return true;
@@ -229,7 +266,20 @@ export const App: React.FC = () => {
     return () => {
       delete (window as unknown as { __textifyHandleBack?: () => boolean }).__textifyHandleBack;
     };
-  }, [friendProfileChatId, editProfileOpen, createGroupOpen, qrOpen, activeCall, route.name]);
+  }, [
+    profile,
+    emailVerified,
+    settings.appLock,
+    appLocked,
+    incomingCall,
+    connectingPendingCall,
+    friendProfileChatId,
+    editProfileOpen,
+    createGroupOpen,
+    qrOpen,
+    activeCall,
+    route.name,
+  ]);
 
   // Listen to Firebase Auth state (skip racing during signUpWithEmail!)
   useEffect(() => {
@@ -408,10 +458,14 @@ export const App: React.FC = () => {
       profile.uid,
       (inc) => {
         if (!inc) {
-          setIncomingCall(null);
+          if (!nativeIncomingIdRef.current) {
+            setIncomingCall(null);
+          }
           return;
         }
+        nativeIncomingIdRef.current = '';
         if (blockedIdsRef.current.includes(inc.callerId)) {
+          void cancelNativeCallNotification();
           void updateCallStatus(inc.callId, 'declined', 0);
           return;
         }
@@ -645,11 +699,85 @@ export const App: React.FC = () => {
     blockedIds,
   ]);
 
-  // Flush persistent offline push retry queue & reconnect Firestore WebChannel on resume/online
+  // Immediately intercept native IncomingCallActivity launches BEFORE splash/home renders!
+  const applyNativePendingCall = useCallback((pending: PendingCallPayload) => {
+    void cancelNativeCallNotification();
+    if (activeCallRef.current?.callId === pending.callId) return;
+    if (!pending.autoAccept && incomingCallRef.current?.callId === pending.callId) return;
+    setSplashDone(true);
+    setRoute((prev) => (prev.name === 'splash' ? { name: 'home' } : prev));
+    if (pending.autoAccept) {
+      nativeIncomingIdRef.current = '';
+      setIncomingCall(null);
+      setConnectingPendingCall(pending);
+      setActiveCall({
+        callId: pending.callId,
+        contactId: pending.callerId,
+        contactName: pending.callerName,
+        contactHandle: pending.callerHandle,
+        type: pending.type,
+        direction: 'incoming',
+        phase: 'ringing',
+        elapsedSec: 0,
+        speaker: true,
+        muted: false,
+        cameraOn: pending.type === 'video',
+        minimized: false,
+        participants: [],
+        isLiveWebRtc: true,
+      });
+    } else {
+      nativeIncomingIdRef.current = pending.callId;
+      setIncomingCall({
+        callId: pending.callId,
+        callerId: pending.callerId,
+        callerName: pending.callerName,
+        callerHandle: pending.callerHandle,
+        calleeId: '',
+        type: pending.type,
+        status: 'ringing',
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    window.__textifyIncomingCall = (raw) => {
+      if (!raw?.callId) return;
+      applyNativePendingCall({
+        callId: raw.callId,
+        callerId: raw.callerId || '',
+        callerName: raw.callerName || 'Friend',
+        callerHandle: raw.callerHandle || '@friend',
+        type: raw.type === 'video' ? 'video' : 'voice',
+        autoAccept: Boolean(raw.autoAccept),
+      });
+    };
+    void consumePendingCall().then((pending) => {
+      if (pending) applyNativePendingCall(pending);
+    });
+    return () => {
+      delete window.__textifyIncomingCall;
+    };
+  }, [applyNativePendingCall]);
+
+  // Flush persistent offline push retry queue, reconnect Firestore & re-arm App Lock on resume
   useEffect(() => {
     if (profile && emailVerified) {
       void flushPushQueue();
     }
+    const lockIfNeeded = (awayMs: number) => {
+      if (
+        settingsRef.current.appLock &&
+        profile &&
+        emailVerified &&
+        awayMs > 5000 &&
+        !incomingCallRef.current &&
+        !activeCallRef.current &&
+        !connectingPendingCallRef.current
+      ) {
+        setAppLocked(true);
+      }
+    };
     const onOnline = () => {
       if (profile && emailVerified) {
         void reconnectFirestore();
@@ -664,6 +792,7 @@ export const App: React.FC = () => {
         if (awayMs > 2500) {
           void reconnectFirestore();
         }
+        lockIfNeeded(awayMs);
         if (profile && emailVerified) {
           void setUserPresence(profile.uid, true).catch(() => {});
           void flushPushQueue();
@@ -676,13 +805,22 @@ export const App: React.FC = () => {
       if (awayMs > 2500) {
         void reconnectFirestore();
       }
+      void consumePendingCall().then((pendingCall) => {
+        if (pendingCall) {
+          applyNativePendingCall(pendingCall);
+          return;
+        }
+        lockIfNeeded(awayMs);
+        if (profile && emailVerified) {
+          void consumePendingNotificationChatId().then((pending) => {
+            if (pending) window.__textifyOpenChat?.(pending);
+          });
+        }
+      });
       if (profile && emailVerified) {
         void setUserPresence(profile.uid, true).catch(() => {});
         void flushPushQueue();
         void setNativeActiveChatId(activeChatIdRef.current);
-        void consumePendingNotificationChatId().then((pending) => {
-          if (pending) window.__textifyOpenChat?.(pending);
-        });
       }
     };
     window.addEventListener('online', onOnline);
@@ -693,7 +831,7 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onHidden);
       window.removeEventListener('textify-resume', onNativeResume);
     };
-  }, [profile?.uid, emailVerified]);
+  }, [profile?.uid, emailVerified, applyNativePendingCall]);
 
   const cleanupCallMedia = () => {
     callCtrlRef.current?.cleanup();
@@ -775,30 +913,39 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleAcceptIncoming = async () => {
-    if (!incomingCall) return;
-    const inc = incomingCall;
+  const handleAcceptIncoming = useCallback(async (override?: IncomingCallDoc) => {
+    const inc = override || incomingCallRef.current;
+    if (!inc) return;
+    nativeIncomingIdRef.current = '';
     setIncomingCall(null);
+    void cancelNativeCallNotification();
     try {
+      const resolved = inc.offer ? inc : (await getCallById(inc.callId)) || inc;
+      if (resolved.status && resolved.status !== 'ringing') {
+        cleanupCallMedia();
+        setActiveCall(null);
+        showToast('Call has already ended');
+        return;
+      }
       setActiveCall({
-        callId: inc.callId,
-        contactId: inc.callerId,
-        contactName: inc.callerName,
-        contactHandle: inc.callerHandle,
-        avatar: inc.callerAvatar,
-        type: inc.type,
+        callId: resolved.callId,
+        contactId: resolved.callerId,
+        contactName: resolved.callerName,
+        contactHandle: resolved.callerHandle,
+        avatar: resolved.callerAvatar,
+        type: resolved.type,
         direction: 'incoming',
         phase: 'connected',
         elapsedSec: 0,
         speaker: true,
         muted: false,
-        cameraOn: inc.type === 'video',
+        cameraOn: resolved.type === 'video',
         minimized: false,
         participants: [],
         isLiveWebRtc: true,
       });
       const ctrl = await answerLiveWebRtcCall({
-        incoming: inc,
+        incoming: resolved,
         onRemoteStream: (stream) => setRemoteStream(stream),
         onConnected: () =>
           setActiveCall((prev) => (prev ? { ...prev, phase: 'connected' } : null)),
@@ -824,12 +971,50 @@ export const App: React.FC = () => {
       await updateCallStatus(inc.callId, 'declined', 0);
       showToast(err instanceof Error ? err.message : 'Call permission denied');
     }
-  };
+  }, [showToast]);
+
+  // Complete cold-start auto-accept call once Firebase Auth finishes restoring session
+  useEffect(() => {
+    if (!connectingPendingCall || !profile || !emailVerified) return;
+    const target = connectingPendingCall;
+    setConnectingPendingCall(null);
+    void getCallById(target.callId).then((callDoc) => {
+      if (!callDoc || callDoc.status !== 'ringing') {
+        cleanupCallMedia();
+        setActiveCall(null);
+        showToast('Call already ended');
+        return;
+      }
+      if (callDoc.calleeId && callDoc.calleeId !== profile.uid) {
+        cleanupCallMedia();
+        setActiveCall(null);
+        return;
+      }
+      void handleAcceptIncoming(callDoc);
+    });
+  }, [connectingPendingCall, profile, emailVerified, handleAcceptIncoming, showToast]);
+
+  // Validate cold-start native IncomingCallModal (without auto-accept) once auth is ready
+  useEffect(() => {
+    const pendingId = nativeIncomingIdRef.current;
+    if (!pendingId || !profile || !emailVerified) return;
+    void getCallById(pendingId).then((callDoc) => {
+      if (nativeIncomingIdRef.current !== pendingId) return;
+      nativeIncomingIdRef.current = '';
+      if (!callDoc || callDoc.status !== 'ringing') {
+        setIncomingCall((prev) => (prev?.callId === pendingId ? null : prev));
+        return;
+      }
+      setIncomingCall(callDoc);
+    });
+  }, [profile, emailVerified, incomingCall?.callId]);
 
   const handleDeclineIncoming = async () => {
     if (!incomingCall) return;
     const id = incomingCall.callId;
+    nativeIncomingIdRef.current = '';
     setIncomingCall(null);
+    void cancelNativeCallNotification();
     await updateCallStatus(id, 'declined', 0);
   };
 
@@ -980,6 +1165,15 @@ export const App: React.FC = () => {
   );
 
   const showMiniBar = Boolean(activeCall && activeCall.minimized && route.name !== 'splash');
+  const showLockScreen = Boolean(
+    profile &&
+      emailVerified &&
+      settings.appLock &&
+      appLocked &&
+      !incomingCall &&
+      !(activeCall && !activeCall.minimized) &&
+      !connectingPendingCall
+  );
 
   return (
     <div className="app-stage">
@@ -998,7 +1192,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {route.name === 'splash' && (
+        {route.name === 'splash' && !incomingCall && !activeCall && !connectingPendingCall && (
           <SplashScreen onComplete={() => setSplashDone(true)} />
         )}
 
@@ -1082,6 +1276,7 @@ export const App: React.FC = () => {
               showToast('All chats marked read');
             }}
             typingNowMs={typingNowMs}
+            onRegisterBackHandler={registerBackHandler}
             hasMiniCallBar={showMiniBar}
           />
         )}
@@ -1220,6 +1415,7 @@ export const App: React.FC = () => {
               activeChat.peerTypingAt && typingNowMs - activeChat.peerTypingAt < 5500
             )}
             onToast={showToast}
+            onRegisterBackHandler={registerBackHandler}
             hasMiniCallBar={showMiniBar}
           />
         )}
@@ -1299,6 +1495,9 @@ export const App: React.FC = () => {
             onResetApp={async () => {
               cleanupCallMedia();
               setActiveCall(null);
+              clearAllLockData();
+              setAppLocked(false);
+              setSettings((prev) => ({ ...prev, appLock: false, twoStep: false }));
               if (fcmInfoRef.current?.deviceId) {
                 await unregisterUserDeviceToken(profile.uid, fcmInfoRef.current.deviceId);
               }
@@ -1313,6 +1512,9 @@ export const App: React.FC = () => {
             onDeleteAccount={async () => {
               cleanupCallMedia();
               setActiveCall(null);
+              clearAllLockData();
+              setAppLocked(false);
+              setSettings((prev) => ({ ...prev, appLock: false, twoStep: false }));
               if (fcmInfoRef.current?.deviceId) {
                 await unregisterUserDeviceToken(profile.uid, fcmInfoRef.current.deviceId);
               }
@@ -1327,6 +1529,8 @@ export const App: React.FC = () => {
               showToast('Account deleted permanently');
             }}
             onToast={showToast}
+            onLockNow={() => setAppLocked(true)}
+            onRegisterBackHandler={registerBackHandler}
             hasMiniCallBar={showMiniBar}
           />
         )}
@@ -1456,6 +1660,32 @@ export const App: React.FC = () => {
               showToast('Profile updated!');
             }}
             onClose={() => setEditProfileOpen(false)}
+          />
+        )}
+
+        {/* App Lock overlay — ALWAYS yields immediately to incoming or active calls */}
+        {showLockScreen && profile && (
+          <LockScreen
+            uid={profile.uid}
+            onUnlock={() => setAppLocked(false)}
+            onSignOut={() => {
+              void (async () => {
+                cleanupCallMedia();
+                setActiveCall(null);
+                clearAllLockData();
+                setAppLocked(false);
+                setSettings((prev) => ({ ...prev, appLock: false, twoStep: false }));
+                if (fcmInfoRef.current?.deviceId) {
+                  await unregisterUserDeviceToken(profile.uid, fcmInfoRef.current.deviceId);
+                }
+                fcmInfoRef.current = null;
+                setFcmRegistered(false);
+                clearPushQueue();
+                await clearNativePushPrefs();
+                await logoutUser(profile.uid);
+                setRoute({ name: 'auth' });
+              })();
+            }}
           />
         )}
 

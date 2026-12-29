@@ -289,7 +289,7 @@ export default {
       return jsonRes({
         ok: true,
         service: 'textify-fcm-relay',
-        version: '1.1.0',
+        version: '1.1.1',
         project: env.FIREBASE_PROJECT_ID || '',
         configured: Boolean(
           env.FIREBASE_PROJECT_ID && env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY
@@ -405,7 +405,8 @@ export default {
           return jsonRes({ ok: true, skipped: 'call_expired', sent: 0 });
         }
         const calleeId = strField(f, 'calleeId');
-        const callerName = strField(f, 'callerName') || 'Friend';
+        const callerName = (strField(f, 'callerName') || 'Friend').slice(0, 100);
+        const callerHandle = (strField(f, 'callerHandle') || '@friend').slice(0, 60);
         const callType = strField(f, 'type') === 'video' ? 'video' : 'voice';
         if (calleeId && calleeId !== caller.uid) recipients.push(calleeId);
         ttlSec = 60;
@@ -415,6 +416,9 @@ export default {
           msgId: '',
           callId,
           senderId: caller.uid,
+          callerName,
+          callerHandle,
+          callType,
           title: `Incoming ${callType} call`,
           body: `${callerName} is calling you…`,
           isCall: '1',

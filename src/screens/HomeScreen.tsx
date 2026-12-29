@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
 
@@ -56,6 +56,7 @@ interface HomeScreenProps {
   onOpenNewChat: () => void;
   onMarkAllRead: () => void;
   typingNowMs?: number;
+  onRegisterBackHandler?: (handler: () => boolean) => () => void;
   hasMiniCallBar?: boolean;
 }
 
@@ -79,6 +80,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onOpenNewChat,
   onMarkAllRead,
   typingNowMs = Date.now(),
+  onRegisterBackHandler,
   hasMiniCallBar = false,
 }) => {
   const [query, setQuery] = useState('');
@@ -91,6 +93,29 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const holdStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const listScopeRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    return onRegisterBackHandler(() => {
+      if (holdChat && !holdBusy) {
+        if (holdConfirm) {
+          setHoldConfirm(null);
+        } else {
+          setHoldChat(null);
+        }
+        return true;
+      }
+      if (fabOpen) {
+        setFabOpen(false);
+        return true;
+      }
+      if (menuOpen) {
+        setMenuOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [onRegisterBackHandler, holdChat, holdBusy, holdConfirm, fabOpen, menuOpen]);
 
   useGSAP(
     () => {
@@ -147,12 +172,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* Warm organic Textify wave wallpaper */}
       <HomeWallpaperWaves />
 
-      {/* Top App Bar */}
+      {/* Top App Bar (blur on inner layer so dropdown backdrop is never clipped) */}
       <header
         className={`relative z-20 ${
           hasMiniCallBar ? 'pt-3' : 'safe-top'
-        } px-4 pb-1.5 flex items-center justify-between gap-2 bg-[var(--bg-app)]/78 backdrop-blur-sm shrink-0`}
+        } px-4 pb-1.5 flex items-center justify-between gap-2 shrink-0`}
       >
+        <div
+          className="pointer-events-none absolute inset-0 bg-[var(--bg-app)]/78 backdrop-blur-sm -z-10"
+          aria-hidden="true"
+        />
         <div className="flex items-center gap-2.5 min-w-0">
           <TextifyLogo size={36} className="shrink-0" />
           <h1 className="text-[24px] font-extrabold tracking-[-0.03em] text-[var(--ink-brand)] truncate">
@@ -179,71 +208,77 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           >
             <MoreVertical size={20} strokeWidth={2} />
           </button>
-
-          {menuOpen && (
-            <>
-              <div
-                className="fixed inset-0 z-30"
-                onClick={() => setMenuOpen(false)}
-                aria-hidden="true"
-              />
-              <div
-                role="menu"
-                className="menu-pop absolute right-0 top-12 z-40 w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.14)] ring-1 ring-[var(--border-subtle)]"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenNewGroup();
-                  }}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <Users size={16} className="text-[var(--ink-brand)]" />
-                  <span>New group</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenQr();
-                  }}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <ScanLine size={16} className="text-[var(--ink-brand)]" />
-                  <span>Add friend (QR)</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onMarkAllRead();
-                  }}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <CheckCheck size={16} className="text-[var(--ink-brand)]" />
-                  <span>Mark all read</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenSettings();
-                  }}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
-                >
-                  <Settings size={16} className="text-[var(--ink-brand)]" />
-                  <span>Settings</span>
-                </button>
-              </div>
-            </>
-          )}
         </div>
       </header>
+
+      {/* Root-level click-outside backdrop & dropdown menu (never clipped by header) */}
+      {menuOpen && (
+        <>
+          <div
+            className="absolute inset-0 z-[35]"
+            onClick={() => setMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="menu"
+            style={{
+              top: hasMiniCallBar
+                ? '58px'
+                : 'calc(max(10px, env(safe-area-inset-top)) + 48px)',
+            }}
+            className="menu-pop absolute right-4 z-[40] w-48 rounded-2xl bg-[var(--bg-surface)] py-1.5 shadow-[0_12px_32px_rgba(80,27,0,0.16)] ring-1 ring-[var(--border-subtle)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenNewGroup();
+              }}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <Users size={16} className="text-[var(--ink-brand)]" />
+              <span>New group</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenQr();
+              }}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <ScanLine size={16} className="text-[var(--ink-brand)]" />
+              <span>Add friend (QR)</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onMarkAllRead();
+              }}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <CheckCheck size={16} className="text-[var(--ink-brand)]" />
+              <span>Mark all read</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpenSettings();
+              }}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[14px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-peach)]"
+            >
+              <Settings size={16} className="text-[var(--ink-brand)]" />
+              <span>Settings</span>
+            </button>
+          </div>
+        </>
+      )}
 
       {/* Always-visible Search Bar */}
       <div className="relative z-10 px-4 pt-1 pb-2 shrink-0">

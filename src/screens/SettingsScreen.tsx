@@ -35,7 +35,15 @@ import {
   showSystemNotification,
 } from '../services/notifications';
 import { Avatar } from '../components/Avatar';
+import { PinModal } from '../components/LockScreen';
 import { TextifyLogo } from '../components/TextifyLogo';
+import {
+  clearAppPin,
+  clearTwoStepPin,
+  hasAppPin,
+  hasTwoStepPin,
+  isAppDeviceLockEnabled,
+} from '../services/lock';
 
 type SettingSheetId =
   | 'account'
@@ -66,6 +74,8 @@ interface SettingsScreenProps {
   onDeleteAccount: () => Promise<void>;
   onSendPasswordReset: () => void;
   onToast: (msg: string) => void;
+  onLockNow?: () => void;
+  onRegisterBackHandler?: (handler: () => boolean) => () => void;
   hasMiniCallBar?: boolean;
 }
 
@@ -119,6 +129,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onDeleteAccount,
   onSendPasswordReset,
   onToast,
+  onLockNow,
+  onRegisterBackHandler,
   hasMiniCallBar = false,
 }) => {
   const [sheet, setSheet] = useState<SettingSheetId>(null);
@@ -127,7 +139,55 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
+  const [pinDialog, setPinDialog] = useState<{
+    kind: 'app' | 'twostep';
+    mode: 'setup' | 'verify' | 'change';
+    title?: string;
+    subtitle?: string;
+    allowDeviceAuthOption?: boolean;
+    onSuccess: (method: 'pin' | 'device') => void;
+  } | null>(null);
   const listScopeRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    return onRegisterBackHandler(() => {
+      if (pinDialog) {
+        setPinDialog(null);
+        return true;
+      }
+      if (confirmDeleteAcc && !deletingAcc) {
+        setConfirmDeleteAcc(false);
+        return true;
+      }
+      if (confirmLogout) {
+        setConfirmLogout(false);
+        return true;
+      }
+      if (sheet) {
+        setSheet(null);
+        return true;
+      }
+      return false;
+    });
+  }, [onRegisterBackHandler, pinDialog, confirmDeleteAcc, deletingAcc, confirmLogout, sheet]);
+
+  const runWithTwoStepGuard = (actionTitle: string, action: () => void) => {
+    if (settings.twoStep && hasTwoStepPin(profile.uid)) {
+      setPinDialog({
+        kind: 'twostep',
+        mode: 'verify',
+        title: 'Two-step verification',
+        subtitle: `Enter your 4-digit 2FA PIN to ${actionTitle}.`,
+        onSuccess: () => {
+          setPinDialog(null);
+          action();
+        },
+      });
+      return;
+    }
+    action();
+  };
 
   useGSAP(
     () => {
@@ -288,8 +348,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                onSendPasswordReset();
-                setSheet(null);
+                runWithTwoStepGuard('send a password reset email', () => {
+                  onSendPasswordReset();
+                  setSheet(null);
+                });
               }}
               className="w-full rounded-2xl bg-[var(--bg-card)] py-3 text-[14px] font-semibold text-[var(--ink-primary)] pressable"
             >
@@ -298,9 +360,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                setDeleteErr(null);
-                setSheet(null);
-                setConfirmDeleteAcc(true);
+                runWithTwoStepGuard('delete your account', () => {
+                  setDeleteErr(null);
+                  setSheet(null);
+                  setConfirmDeleteAcc(true);
+                });
               }}
               className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--bg-danger-soft)] py-3 text-[14px] font-bold text-[var(--danger)] pressable"
             >
@@ -342,23 +406,165 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
           </div>
         );
-      case 'security':
+      case 'security': {
+        const appPinReady = hasAppPin(profile.uid);
+        const deviceLockReady = isAppDeviceLockEnabled(profile.uid);
+        const twoStepReady = hasTwoStepPin(profile.uid);
         return (
-          <div className="divide-y divide-[var(--border-subtle)]">
-            <ToggleRow
-              title="App lock"
-              desc="Require device PIN/biometric when opening Textify"
-              value={settings.appLock}
-              onChange={(v) => onUpdateSettings({ appLock: v })}
-            />
-            <ToggleRow
-              title="Two-step verification"
-              desc="Extra PIN protection for account changes"
-              value={settings.twoStep}
-              onChange={(v) => onUpdateSettings({ twoStep: v })}
-            />
+          <div className="space-y-3">
+            <div className="divide-y divide-[var(--border-subtle)]">
+              <ToggleRow
+                title="App lock"
+                desc={
+                  settings.appLock
+                    ? appPinReady && deviceLockReady
+                      ? 'Locked with 4-digit PIN & phone lock'
+                      : appPinReady
+                        ? 'Locked with 4-digit Textify PIN'
+                        : 'Locked with phone fingerprint / PIN'
+                    : 'Require PIN or phone lock when opening Textify'
+                }
+                value={settings.appLock}
+                onChange={(next) => {
+                  if (next) {
+                    setPinDialog({
+                      kind: 'app',
+                      mode: 'setup',
+                      allowDeviceAuthOption: isNativeAndroid(),
+                      onSuccess: (method) => {
+                        setPinDialog(null);
+                        onUpdateSettings({ appLock: true });
+                        onToast(
+                          method === 'device'
+                            ? 'App lock enabled with phone lock!'
+                            : 'App lock enabled!'
+                        );
+                      },
+                    });
+                  } else if (appPinReady) {
+                    setPinDialog({
+                      kind: 'app',
+                      mode: 'verify',
+                      title: 'Turn off App lock',
+                      subtitle: 'Enter your App Lock PIN to disable it.',
+                      allowDeviceAuthOption: isNativeAndroid(),
+                      onSuccess: () => {
+                        setPinDialog(null);
+                        clearAppPin(profile.uid);
+                        onUpdateSettings({ appLock: false });
+                        onToast('App lock turned off');
+                      },
+                    });
+                  } else {
+                    runWithTwoStepGuard('turn off App lock', () => {
+                      clearAppPin(profile.uid);
+                      onUpdateSettings({ appLock: false });
+                      onToast('App lock turned off');
+                    });
+                  }
+                }}
+              />
+              <ToggleRow
+                title="Two-step verification"
+                desc={
+                  settings.twoStep && twoStepReady
+                    ? 'Active — protects account deletion & password reset'
+                    : 'Extra 4-digit PIN for sensitive account changes'
+                }
+                value={settings.twoStep}
+                onChange={(next) => {
+                  if (next) {
+                    setPinDialog({
+                      kind: 'twostep',
+                      mode: 'setup',
+                      onSuccess: () => {
+                        setPinDialog(null);
+                        onUpdateSettings({ twoStep: true });
+                        onToast('Two-step verification enabled!');
+                      },
+                    });
+                  } else if (twoStepReady) {
+                    setPinDialog({
+                      kind: 'twostep',
+                      mode: 'verify',
+                      title: 'Turn off Two-Step Verification',
+                      subtitle: 'Enter your 4-digit 2FA PIN to disable it.',
+                      onSuccess: () => {
+                        setPinDialog(null);
+                        clearTwoStepPin(profile.uid);
+                        onUpdateSettings({ twoStep: false });
+                        onToast('Two-step verification turned off');
+                      },
+                    });
+                  } else {
+                    clearTwoStepPin(profile.uid);
+                    onUpdateSettings({ twoStep: false });
+                    onToast('Two-step verification turned off');
+                  }
+                }}
+              />
+            </div>
+
+            {settings.appLock && (
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPinDialog({
+                      kind: 'app',
+                      mode: appPinReady ? 'change' : 'setup',
+                      title: appPinReady ? 'Change App Lock PIN' : 'Set backup App Lock PIN',
+                      onSuccess: () => {
+                        setPinDialog(null);
+                        onToast(appPinReady ? 'App Lock PIN updated!' : 'Backup PIN saved!');
+                      },
+                    })
+                  }
+                  className="w-full rounded-2xl bg-[var(--bg-card)] py-2.5 text-[13.5px] font-bold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+                >
+                  {appPinReady ? 'Change App Lock PIN' : 'Set backup 4-digit PIN'}
+                </button>
+                {onLockNow && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSheet(null);
+                      onLockNow();
+                    }}
+                    className="w-full rounded-2xl bg-[var(--bg-peach)] py-2.5 text-[13.5px] font-bold text-[var(--ink-brand)] hover:bg-[var(--bg-peach-strong)] pressable"
+                  >
+                    Lock Textify now
+                  </button>
+                )}
+              </div>
+            )}
+
+            {settings.twoStep && twoStepReady && (
+              <button
+                type="button"
+                onClick={() =>
+                  setPinDialog({
+                    kind: 'twostep',
+                    mode: 'change',
+                    title: 'Change 2FA PIN',
+                    onSuccess: () => {
+                      setPinDialog(null);
+                      onToast('2FA PIN updated!');
+                    },
+                  })
+                }
+                className="w-full rounded-2xl bg-[var(--bg-card)] py-2.5 text-[13.5px] font-bold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+              >
+                Change Two-Step PIN
+              </button>
+            )}
+
+            <p className="text-[12px] text-[var(--ink-muted)] leading-snug">
+              PINs are hashed with SHA-256 and stored privately on this device. Incoming calls always ring immediately over App Lock so you never miss a call.
+            </p>
           </div>
         );
+      }
       case 'chats':
         return (
           <div className="space-y-4">
@@ -905,6 +1111,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {pinDialog && (
+        <PinModal
+          uid={profile.uid}
+          kind={pinDialog.kind}
+          mode={pinDialog.mode}
+          title={pinDialog.title}
+          subtitle={pinDialog.subtitle}
+          allowDeviceAuthOption={pinDialog.allowDeviceAuthOption}
+          onSuccess={pinDialog.onSuccess}
+          onCancel={() => setPinDialog(null)}
+        />
       )}
     </div>
   );
