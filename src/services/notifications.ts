@@ -28,6 +28,22 @@ interface TextifyNativePluginInterface {
   setKeepAliveEnabled: (opts: { enabled: boolean }) => Promise<void>;
   isIgnoringBatteryOptimizations: () => Promise<{ ignoring: boolean }>;
   requestIgnoreBatteryOptimizations: () => Promise<void>;
+  syncBackgroundSession: (opts: {
+    enabled: boolean;
+    uid: string;
+    idToken: string;
+    refreshToken: string;
+    tokenExpiryMs: number;
+    apiKey: string;
+    projectId: string;
+    sound: boolean;
+    vibrate: boolean;
+    callAlerts: boolean;
+    blockedIds: string[];
+  }) => Promise<void>;
+  clearBackgroundSession: () => Promise<void>;
+  canUseFullScreenIntent: () => Promise<{ allowed: boolean }>;
+  requestFullScreenIntentPermission: () => Promise<void>;
   addListener(
     eventName: 'screenFrame',
     cb: (ev: { data: string }) => void
@@ -169,6 +185,60 @@ export async function requestBatteryUnrestricted(): Promise<void> {
   try {
     if (isNativeAndroid()) {
       await TextifyNative.requestIgnoreBatteryOptimizations();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function syncBackgroundSession(params: {
+  enabled: boolean;
+  uid: string;
+  idToken: string;
+  refreshToken: string;
+  tokenExpiryMs: number;
+  apiKey: string;
+  projectId: string;
+  sound: boolean;
+  vibrate: boolean;
+  callAlerts: boolean;
+  blockedIds: string[];
+}): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.syncBackgroundSession(params);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function clearBackgroundSession(): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.clearBackgroundSession();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export async function canUseFullScreenCallAlerts(): Promise<boolean> {
+  try {
+    if (isNativeAndroid()) {
+      const res = await TextifyNative.canUseFullScreenIntent();
+      return Boolean(res?.allowed);
+    }
+  } catch {
+    // Ignore
+  }
+  return true;
+}
+
+export async function requestFullScreenCallPermission(): Promise<void> {
+  try {
+    if (isNativeAndroid()) {
+      await TextifyNative.requestFullScreenIntentPermission();
     }
   } catch {
     // Ignore
