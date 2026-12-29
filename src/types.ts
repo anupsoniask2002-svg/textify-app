@@ -148,6 +148,7 @@ export interface ActiveCallSession {
   cameraOn: boolean;
   minimized: boolean;
   participants: string[];
+  screenSharing?: boolean;
   /** True when backed by live Firestore + WebRTC signaling */
   isLiveWebRtc: boolean;
 }
