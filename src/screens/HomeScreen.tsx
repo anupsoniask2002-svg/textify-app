@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -13,11 +13,15 @@ import {
   Search,
   Settings,
   SquarePen,
+  Trash2,
+  UserMinus,
+  UserRound,
   Video,
   X,
 } from 'lucide-react';
 import type { CallRecord, CallType, ChatThread, HomeTab } from '../types';
 import { formatDuration } from '../services/storage';
+import { triggerHaptic } from '../services/imageUtils';
 import { Avatar } from '../components/Avatar';
 import { TextifyLogo } from '../components/TextifyLogo';
 
@@ -31,6 +35,8 @@ interface HomeScreenProps {
   onDismissWelcome: () => void;
   onOpenChat: (chatId: string) => void;
   onOpenFriendProfile?: (chatId: string) => void;
+  onClearChat?: (chatId: string) => Promise<void>;
+  onDeleteChat?: (chat: ChatThread) => Promise<void>;
   onOpenCallDetails: (callId: string) => void;
   onStartCall: (contact: {
     contactId: string;
@@ -57,6 +63,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onDismissWelcome,
   onOpenChat,
   onOpenFriendProfile,
+  onClearChat,
+  onDeleteChat,
   onOpenCallDetails,
   onStartCall,
   onOpenSettings,
@@ -69,6 +77,20 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [holdChat, setHoldChat] = useState<ChatThread | null>(null);
+  const [holdConfirm, setHoldConfirm] = useState<'clear' | 'delete' | null>(null);
+  const [holdBusy, setHoldBusy] = useState(false);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressNextClickRef = useRef(false);
+
+  const clearHold = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdStartRef.current = null;
+  };
 
   const filteredChats = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -329,8 +351,39 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <li key={chat.id} className="home-list-item">
                       <button
                         type="button"
-                        onClick={() => onOpenChat(chat.id)}
-                        className="w-full flex items-center gap-3.5 py-3.5 text-left rounded-xl hover:bg-[var(--bg-card)]/70 px-1.5 -mx-1.5 pressable"
+                        onPointerDown={(e) => {
+                          holdStartRef.current = { x: e.clientX, y: e.clientY };
+                          suppressNextClickRef.current = false;
+                          holdTimerRef.current = window.setTimeout(() => {
+                            holdTimerRef.current = null;
+                            suppressNextClickRef.current = true;
+                            triggerHaptic(true, 30);
+                            setHoldConfirm(null);
+                            setHoldChat(chat);
+                          }, 450);
+                        }}
+                        onPointerMove={(e) => {
+                          const s = holdStartRef.current;
+                          if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) {
+                            clearHold();
+                          }
+                        }}
+                        onPointerUp={clearHold}
+                        onPointerCancel={clearHold}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          clearHold();
+                          setHoldConfirm(null);
+                          setHoldChat(chat);
+                        }}
+                        onClick={() => {
+                          if (suppressNextClickRef.current) {
+                            suppressNextClickRef.current = false;
+                            return;
+                          }
+                          onOpenChat(chat.id);
+                        }}
+                        className="w-full flex items-center gap-3.5 py-3.5 text-left rounded-xl hover:bg-[var(--bg-card)]/70 px-1.5 -mx-1.5 pressable select-none"
                       >
                         <span
                           role="button"
@@ -549,6 +602,155 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           <Phone size={22} strokeWidth={2.2} />
         )}
       </button>
+
+      {/* Hold-on-Chat Action Sheet (Clear / Delete chat / View profile) */}
+      {holdChat && (
+        <div
+          className="absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          onClick={() => {
+            if (!holdBusy) {
+              setHoldChat(null);
+              setHoldConfirm(null);
+            }
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+          >
+            <div className="flex items-center gap-3 pb-2 border-b border-[var(--border-subtle)]">
+              <Avatar src={holdChat.avatar} name={holdChat.name} size={46} isGroup={holdChat.isGroup} />
+              <div className="min-w-0 flex-1">
+                <div className="text-[16px] font-extrabold text-[var(--ink-primary)] truncate">
+                  {holdChat.name}
+                </div>
+                <div className="text-[12.5px] text-[var(--ink-secondary)] truncate">
+                  {holdChat.handle}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={holdBusy}
+                onClick={() => {
+                  setHoldChat(null);
+                  setHoldConfirm(null);
+                }}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-peach)]"
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {holdConfirm === 'clear' ? (
+              <div className="rounded-2xl bg-[var(--bg-peach)] p-4 space-y-3">
+                <p className="text-[13.5px] font-bold text-[var(--ink-brand)]">
+                  Clear all messages with {holdChat.name}?
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={holdBusy}
+                    onClick={() => setHoldConfirm(null)}
+                    className="rounded-xl bg-[var(--bg-surface)] py-2.5 text-[13.5px] font-bold text-[var(--ink-primary)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={holdBusy}
+                    onClick={async () => {
+                      if (!onClearChat) return;
+                      setHoldBusy(true);
+                      try {
+                        await onClearChat(holdChat.id);
+                        setHoldChat(null);
+                        setHoldConfirm(null);
+                      } finally {
+                        setHoldBusy(false);
+                      }
+                    }}
+                    className="rounded-xl bg-[var(--ink-brand)] py-2.5 text-[13.5px] font-bold text-[var(--bg-app)]"
+                  >
+                    {holdBusy ? 'Clearing…' : 'Clear'}
+                  </button>
+                </div>
+              </div>
+            ) : holdConfirm === 'delete' ? (
+              <div className="rounded-2xl bg-[var(--bg-danger-soft)] p-4 space-y-3">
+                <p className="text-[13.5px] font-bold text-[var(--danger)]">
+                  Delete this chat and remove {holdChat.name} from your list?
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={holdBusy}
+                    onClick={() => setHoldConfirm(null)}
+                    className="rounded-xl bg-[var(--bg-surface)] py-2.5 text-[13.5px] font-bold text-[var(--ink-primary)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={holdBusy}
+                    onClick={async () => {
+                      if (!onDeleteChat) return;
+                      setHoldBusy(true);
+                      try {
+                        await onDeleteChat(holdChat);
+                        setHoldChat(null);
+                        setHoldConfirm(null);
+                      } finally {
+                        setHoldBusy(false);
+                      }
+                    }}
+                    className="rounded-xl bg-[var(--danger)] py-2.5 text-[13.5px] font-bold text-white"
+                  >
+                    {holdBusy ? 'Deleting…' : 'Delete'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {onOpenFriendProfile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const id = holdChat.id;
+                      setHoldChat(null);
+                      onOpenFriendProfile(id);
+                    }}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[14.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+                  >
+                    <UserRound size={18} className="text-[var(--ink-brand)]" />
+                    <span>View profile</span>
+                  </button>
+                )}
+                {onClearChat && (
+                  <button
+                    type="button"
+                    onClick={() => setHoldConfirm('clear')}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[14.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+                  >
+                    <Trash2 size={18} className="text-[var(--ink-brand)]" />
+                    <span>Clear chat</span>
+                  </button>
+                )}
+                {onDeleteChat && (
+                  <button
+                    type="button"
+                    onClick={() => setHoldConfirm('delete')}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-[14.5px] font-bold text-[var(--danger)] pressable"
+                  >
+                    <UserMinus size={18} />
+                    <span>Delete chat</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
