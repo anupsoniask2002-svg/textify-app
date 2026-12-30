@@ -2351,16 +2351,12 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.SystemBarStyle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
-import androidx.core.graphics.Insets;
-import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
-import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.ArrayList;
@@ -2394,18 +2390,8 @@ public class MainActivity extends BridgeActivity {
         barCtrl.setAppearanceLightStatusBars(true);
         barCtrl.setAppearanceLightNavigationBars(true);
 
-        // Apply IME (keyboard + autocorrect suggestion bar) bottom inset cleanly under EdgeToEdge
-        // so the composer and keyboard suggestions are never clipped or hidden behind the keyboard.
-        View contentView = findViewById(android.R.id.content);
-        if (contentView != null) {
-            ViewCompat.setOnApplyWindowInsetsListener(contentView, (v, insets) -> {
-                Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
-                boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
-                v.setPadding(0, 0, 0, imeVisible ? imeInsets.bottom : 0);
-                return insets;
-            });
-            ViewCompat.requestApplyInsets(contentView);
-        }
+        // NOTE: Do NOT add manual IME bottom padding here — adjustResize + interactive-widget=resizes-content
+        // already size the WebView flush above the keyboard; adding imeInsets.bottom causes a double-height gray gap.
 
         TextifyNativePlugin.ensureChannels(this);
         captureLaunchChat(getIntent());
