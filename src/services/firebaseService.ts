@@ -16,6 +16,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   increment,
   limit,
@@ -38,7 +39,35 @@ import {
   startNativeScreenShare,
   stopNativeScreenShare,
 } from './notifications';
-import { enqueueCallPush, enqueueMessagePush, flushPushQueue } from './pushRelay';
+import { cancelMessagePush, enqueueCallPush, enqueueMessagePush } from './pushRelay';
+import {
+  applyReceiptAndQueueCleanup,
+  applyRevokeLocally,
+  clearLocalChat,
+  createUniqueMessageId,
+  deleteLocalChat,
+  derivePreviewText,
+  getLocalChatRecord,
+  getLocalMessageRecord,
+  getLocalMessages,
+  getPendingOutboxJobs,
+  isDurableStorageAvailable,
+  markAckSentLocally,
+  markChatRelaySynced,
+  markLocalDeletedForMe,
+  markLocalMessagesReadAndQueueReceipts,
+  markLocalRevokedByMeAndQueue,
+  markOutgoingUploaded,
+  openLocalDb,
+  removeOutboxJob,
+  rescheduleOutboxJob,
+  saveIncomingMessageAndQueueAck,
+  saveOutgoingMessageAndQueueUpload,
+  subscribeLocalChats,
+  subscribeLocalMessages,
+  upsertRemoteChatMetadata,
+  type OutboxJob,
+} from './localDb';
 import type {
   CallDirection,
   CallRecord,
@@ -699,20 +728,15 @@ export async function createGroupChat(
     admins: [me.uid],
     participantProfiles,
     unread,
-    lastMessageText: welcomeText,
+    lastMessageText: '',
     lastMessageSenderId: me.uid,
     lastMessageStatus: 'sent',
     lastMessageAt: serverTimestamp(),
+    relaySeq: 0,
     createdAt: serverTimestamp(),
   });
 
-  await addDoc(collection(db, 'chats', groupRef.id, 'messages'), {
-    senderId: me.uid,
-    senderName: me.name,
-    text: welcomeText,
-    status: 'sent',
-    createdAt: serverTimestamp(),
-  }).catch(() => {});
+  await sendTextMessage(groupRef.id, me, undefined, welcomeText, participants).catch(() => {});
 
   return groupRef.id;
 }
@@ -753,8 +777,429 @@ export async function leaveGroupChat(chatId: string, myUid: string): Promise<voi
 }
 
 // ---------------------------------------------------------------------------
-// REAL-TIME CHATS & MESSAGES
+// LOCAL-FIRST CHATS, TEMPORARY RELAY & DURABLE OUTBOX ENGINE (v1.1.5)
 // ---------------------------------------------------------------------------
+
+interface RelayRuntimeHooks {
+  getActiveChatId: () => string;
+  getReadReceipts: () => boolean;
+  onIncomingMessage?: (info: {
+    chatId: string;
+    msgId: string;
+    senderId: string;
+    senderName: string;
+    preview: string;
+  }) => void;
+}
+
+let relayHooks: RelayRuntimeHooks = {
+  getActiveChatId: () => '',
+  getReadReceipts: () => true,
+};
+
+export function configureRelayHooks(hooks: RelayRuntimeHooks): void {
+  relayHooks = hooks;
+}
+
+const OUTBOX_BACKOFF_MS = [1500, 3000, 6000, 12000, 25000, 60000];
+let outboxTimer: number | null = null;
+const outboxRunningFor = new Set<string>();
+const outboxDirtyFor = new Set<string>();
+const relayPullInFlight = new Set<string>();
+const relayPullPending = new Set<string>();
+
+function scheduleOutboxRetry(ownerUid: string, delayMs: number): void {
+  if (outboxTimer !== null) window.clearTimeout(outboxTimer);
+  outboxTimer = window.setTimeout(() => {
+    outboxTimer = null;
+    void flushLocalOutbox(ownerUid);
+  }, Math.max(800, delayMs));
+}
+
+function isPermanentFirestoreError(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code || '';
+  return code === 'permission-denied' || code === 'invalid-argument';
+}
+
+export async function flushLocalOutbox(ownerUid: string): Promise<void> {
+  if (!ownerUid) return;
+  if (outboxRunningFor.has(ownerUid)) {
+    outboxDirtyFor.add(ownerUid);
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!auth.currentUser || auth.currentUser.uid !== ownerUid) return;
+
+  outboxRunningFor.add(ownerUid);
+  let soonestDelay = Number.POSITIVE_INFINITY;
+
+  try {
+    await openLocalDb();
+    const jobs = await getPendingOutboxJobs(ownerUid);
+    for (const job of jobs) {
+      if (job.nextTryAt > Date.now()) {
+        soonestDelay = Math.min(soonestDelay, job.nextTryAt - Date.now());
+        continue;
+      }
+      try {
+        await processOutboxJob(ownerUid, job);
+      } catch (err) {
+        const nextAttempts = job.attempts + 1;
+        // Drop permanent errors on non-upload cleanup/receipt jobs after retries so queue never wedges
+        if (
+          isPermanentFirestoreError(err) &&
+          job.kind !== 'upload_msg' &&
+          nextAttempts >= 3
+        ) {
+          await removeOutboxJob(ownerUid, job.jobId);
+          continue;
+        }
+        if (
+          (job.kind === 'delete_event_server' || job.kind === 'delete_msg_server') &&
+          nextAttempts >= 10
+        ) {
+          await removeOutboxJob(ownerUid, job.jobId);
+          continue;
+        }
+        const delay = OUTBOX_BACKOFF_MS[Math.min(job.attempts, OUTBOX_BACKOFF_MS.length - 1)];
+        await rescheduleOutboxJob(ownerUid, job.jobId, nextAttempts, Date.now() + delay);
+        soonestDelay = Math.min(soonestDelay, delay);
+      }
+    }
+  } finally {
+    outboxRunningFor.delete(ownerUid);
+  }
+
+  if (outboxDirtyFor.has(ownerUid)) {
+    outboxDirtyFor.delete(ownerUid);
+    void flushLocalOutbox(ownerUid);
+    return;
+  }
+  if (Number.isFinite(soonestDelay)) {
+    scheduleOutboxRetry(ownerUid, soonestDelay);
+  }
+}
+
+async function processOutboxJob(ownerUid: string, job: OutboxJob): Promise<void> {
+  if (job.kind === 'upload_msg' && job.msgId) {
+    const localMsg = await getLocalMessageRecord(ownerUid, job.chatId, job.msgId);
+    if (!localMsg || localMsg.revoked) {
+      await removeOutboxJob(ownerUid, job.jobId);
+      return;
+    }
+    if (
+      localMsg.status === 'delivered' ||
+      localMsg.status === 'read' ||
+      localMsg.syncState === 'server_cleaned'
+    ) {
+      await markOutgoingUploaded(ownerUid, job.chatId, job.msgId);
+      return;
+    }
+
+    const msgRef = doc(db, 'chats', job.chatId, 'messages', job.msgId);
+    const chatRef = doc(db, 'chats', job.chatId);
+
+    // Check server first so app-restart retries never double-increment unread count!
+    try {
+      const existing = await getDocFromServer(msgRef);
+      if (existing.exists()) {
+        await markOutgoingUploaded(ownerUid, job.chatId, job.msgId);
+        enqueueMessagePush(job.chatId, job.msgId);
+        return;
+      }
+    } catch {
+      // Proceed to idempotent writeBatch if server check wasn't conclusive
+    }
+
+    const payload: Record<string, unknown> = {
+      kind: 'msg',
+      relayVersion: 2,
+      msgId: localMsg.id,
+      senderId: localMsg.senderId,
+      senderName: localMsg.senderName || 'Textify User',
+      status: 'sent',
+      clientCreatedAt: localMsg.createdAt,
+      createdAt: serverTimestamp(),
+      pendingFor: localMsg.pendingFor,
+      ackedBy: {},
+      readBy: {},
+    };
+    if (localMsg.text !== undefined) payload.text = localMsg.text;
+    if (localMsg.stickerId !== undefined) payload.stickerId = localMsg.stickerId;
+    if (localMsg.attachment !== undefined) payload.attachment = localMsg.attachment;
+
+    const preview = derivePreviewText(localMsg);
+    const batch = writeBatch(db);
+    batch.set(msgRef, payload);
+    const chatUpdates: Record<string, unknown> = {
+      lastMessageText: preview,
+      lastMessageSenderId: localMsg.senderId,
+      lastMessageStatus: 'sent',
+      lastMessageAt: serverTimestamp(),
+      lastMessageId: localMsg.id,
+      relaySeq: increment(1),
+      [`typing.${localMsg.senderId}`]: 0,
+    };
+    localMsg.pendingFor.forEach((uid) => {
+      if (uid && uid !== localMsg.senderId) {
+        chatUpdates[`unread.${uid}`] = increment(1);
+      }
+    });
+    batch.update(chatRef, chatUpdates);
+    await batch.commit();
+
+    await markOutgoingUploaded(ownerUid, job.chatId, job.msgId);
+    enqueueMessagePush(job.chatId, job.msgId);
+    return;
+  }
+
+  if (job.kind === 'send_receipt' && job.msgId && job.receiptState && job.originalSenderId) {
+    // Hard guard: never emit a 'delivered' ack if IndexedDB isn't durably persisted!
+    if (job.receiptState === 'delivered' && !isDurableStorageAvailable()) {
+      return;
+    }
+    const eventDocId = `rcpt_${job.msgId}_${ownerUid}_${job.receiptState}`;
+    const eventRef = doc(db, 'chats', job.chatId, 'messages', eventDocId);
+    const chatRef = doc(db, 'chats', job.chatId);
+    const batch = writeBatch(db);
+    batch.set(eventRef, {
+      kind: 'receipt',
+      targetMsgId: job.msgId,
+      fromUid: ownerUid,
+      originalSenderId: job.originalSenderId,
+      state: job.receiptState,
+      acked: true,
+      ...(job.receiptState === 'delivered' ? { storedAt: job.ts } : { readAt: job.ts }),
+      ts: job.ts,
+      createdAt: serverTimestamp(),
+    });
+    batch.update(chatRef, { relaySeq: increment(1) });
+    await batch.commit();
+
+    // Opportunistic update on message doc for legacy v1.1.4 senders (NEVER creates deleted doc!)
+    const msgRef = doc(db, 'chats', job.chatId, 'messages', job.msgId);
+    void updateDoc(
+      msgRef,
+      job.receiptState === 'delivered'
+        ? { [`ackedBy.${ownerUid}`]: job.ts, status: 'delivered' }
+        : { [`readBy.${ownerUid}`]: job.ts, [`ackedBy.${ownerUid}`]: job.ts, status: 'read' }
+    ).catch(() => {});
+
+    await markAckSentLocally(ownerUid, job.chatId, job.msgId, job.receiptState, job.ts);
+    await removeOutboxJob(ownerUid, job.jobId);
+    return;
+  }
+
+  if (job.kind === 'delete_msg_server' && job.msgId) {
+    // Safety verification: delete from Firebase ONLY after ALL recipients confirmed local storage!
+    const localMsg = await getLocalMessageRecord(ownerUid, job.chatId, job.msgId);
+    if (!localMsg || localMsg.senderId !== ownerUid || localMsg.relayVersion < 2) {
+      await removeOutboxJob(ownerUid, job.jobId);
+      return;
+    }
+    const allAcked =
+      localMsg.pendingFor.length > 0 &&
+      localMsg.pendingFor.every((u) => Boolean(localMsg.deliveredBy[u]));
+    if (!allAcked) {
+      await removeOutboxJob(ownerUid, job.jobId);
+      return;
+    }
+    await deleteDoc(doc(db, 'chats', job.chatId, 'messages', job.msgId)).catch(() => {});
+    cancelMessagePush(job.msgId);
+    await removeOutboxJob(ownerUid, job.jobId);
+    return;
+  }
+
+  if (job.kind === 'send_revoke' && job.msgId) {
+    const revDocId = `rev_${job.msgId}`;
+    const revRef = doc(db, 'chats', job.chatId, 'messages', revDocId);
+    const chatRef = doc(db, 'chats', job.chatId);
+    const pendingFor = job.pendingFor ?? [];
+    const batch = writeBatch(db);
+    if (pendingFor.length > 0) {
+      batch.set(revRef, {
+        kind: 'revoke',
+        targetMsgId: job.msgId,
+        senderId: ownerUid,
+        pendingFor,
+        ackedBy: {},
+        ts: job.ts,
+        createdAt: serverTimestamp(),
+      });
+      batch.update(chatRef, { relaySeq: increment(1) });
+    }
+    batch.delete(doc(db, 'chats', job.chatId, 'messages', job.msgId));
+    await batch.commit();
+    cancelMessagePush(job.msgId);
+    await removeOutboxJob(ownerUid, job.jobId);
+    return;
+  }
+
+  if (job.kind === 'delete_event_server' && job.eventDocId) {
+    await deleteDoc(doc(db, 'chats', job.chatId, 'messages', job.eventDocId)).catch(() => {});
+    await removeOutboxJob(ownerUid, job.jobId);
+  }
+}
+
+async function ingestRelayDocs(
+  chatId: string,
+  myUid: string,
+  docs: Array<{ id: string; data: () => Record<string, unknown> }>,
+  participants: string[]
+): Promise<void> {
+  let queuedOutboxWork = false;
+  const activeChatId = relayHooks.getActiveChatId();
+  const sendReadReceipts = relayHooks.getReadReceipts();
+
+  for (const d of docs) {
+    const data = d.data();
+    const kind = String(data.kind || 'msg');
+
+    if (kind === 'receipt') {
+      const targetMsgId = String(data.targetMsgId || '');
+      const fromUid = String(data.fromUid || '');
+      const originalSenderId = String(data.originalSenderId || '');
+      const state = data.state === 'read' ? 'read' : data.state === 'delivered' ? 'delivered' : null;
+      if (!targetMsgId || !fromUid || !state) continue;
+      if (originalSenderId !== myUid || fromUid === myUid) continue;
+      if (participants.length > 0 && !participants.includes(fromUid)) continue;
+
+      const storedAt = Number(data.storedAt || 0);
+      const readAt = Number(data.readAt || 0);
+      // Reject unconfirmed/invalid delivery acknowledgements!
+      if (state === 'delivered' && (data.acked !== true || storedAt <= 0)) continue;
+      if (state === 'read' && (readAt || Number(data.ts || 0)) <= 0) continue;
+
+      const ts = state === 'read' ? (readAt || Number(data.ts || Date.now())) : storedAt;
+      await applyReceiptAndQueueCleanup({
+        ownerUid: myUid,
+        chatId,
+        eventDocId: d.id,
+        targetMsgId,
+        fromUid,
+        state,
+        ts,
+      });
+      cancelMessagePush(targetMsgId);
+      queuedOutboxWork = true;
+      continue;
+    }
+
+    if (kind === 'revoke') {
+      const targetMsgId = String(data.targetMsgId || '');
+      const revokerUid = String(data.senderId || '');
+      if (!targetMsgId || !revokerUid || revokerUid === myUid) continue;
+      if (participants.length > 0 && !participants.includes(revokerUid)) continue;
+
+      await applyRevokeLocally({
+        ownerUid: myUid,
+        chatId,
+        targetMsgId,
+        revokerUid,
+      });
+
+      const pending = Array.isArray(data.pendingFor) ? (data.pendingFor as string[]) : [];
+      const ackedMap = (data.ackedBy as Record<string, number>) ?? {};
+      const nextAcked = { ...ackedMap, [myUid]: Date.now() };
+      const allApplied = pending.length === 0 || pending.every((u) => Boolean(nextAcked[u]));
+      const revRef = doc(db, 'chats', chatId, 'messages', d.id);
+      if (allApplied) {
+        void deleteDoc(revRef).catch(() => {});
+      } else {
+        void updateDoc(revRef, { [`ackedBy.${myUid}`]: nextAcked[myUid] }).catch(() => {});
+      }
+      continue;
+    }
+
+    // Standard message payload (`kind === 'msg'` or legacy doc without `kind`)
+    const senderId = String(data.senderId || '');
+    if (!senderId) continue;
+    const msgId = String(data.msgId || d.id);
+    const createdAt = Number(data.clientCreatedAt) || toMillis(data.createdAt);
+    const relayVersion = Number(data.relayVersion || 1);
+    const pendingFor = Array.isArray(data.pendingFor)
+      ? (data.pendingFor as string[]).filter((u) => u && u !== senderId)
+      : participants.filter((u) => u && u !== senderId);
+    const deliveredBy = (data.ackedBy as Record<string, number>) ?? {};
+    const readBy = (data.readBy as Record<string, number>) ?? {};
+    const remoteDeletedForMe = Array.isArray(data.deletedFor) && data.deletedFor.includes(myUid);
+
+    const res = await saveIncomingMessageAndQueueAck({
+      ownerUid: myUid,
+      chatId,
+      msgId,
+      senderId,
+      senderName: data.senderName as string | undefined,
+      text: data.text as string | undefined,
+      stickerId: data.stickerId as string | undefined,
+      attachment: data.attachment as MessageAttachment | undefined,
+      createdAt,
+      serverStatus: (data.status as MessageStatus) || 'sent',
+      pendingFor,
+      deliveredBy,
+      readBy,
+      relayVersion,
+      isChatOpenNow: activeChatId === chatId,
+      sendReadReceipts,
+      remoteDeletedForMe,
+    });
+
+    if (res.durable) {
+      queuedOutboxWork = true;
+    }
+    if (res.shouldNotify) {
+      relayHooks.onIncomingMessage?.({
+        chatId,
+        msgId,
+        senderId,
+        senderName: String(data.senderName || ''),
+        preview: derivePreviewText({
+          text: data.text as string | undefined,
+          stickerId: data.stickerId as string | undefined,
+          attachment: data.attachment as MessageAttachment | undefined,
+        }),
+      });
+    }
+  }
+
+  if (queuedOutboxWork) {
+    void flushLocalOutbox(myUid);
+  }
+}
+
+export async function syncChatFromRelay(
+  chatId: string,
+  myUid: string,
+  relaySeq = 0,
+  participants: string[] = []
+): Promise<void> {
+  if (!chatId || !myUid) return;
+  const key = `${myUid}::${chatId}`;
+  if (relayPullInFlight.has(key)) {
+    relayPullPending.add(key);
+    return;
+  }
+  relayPullInFlight.add(key);
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'chats', chatId, 'messages'), orderBy('createdAt', 'asc'), limit(500))
+    );
+    const localChat = await getLocalChatRecord(myUid, chatId);
+    const effParticipants = participants.length > 0 ? participants : (localChat?.participants ?? []);
+    if (!snap.empty) {
+      await ingestRelayDocs(chatId, myUid, snap.docs, effParticipants);
+    }
+    await markChatRelaySynced(myUid, chatId, relaySeq);
+  } catch {
+    // Non-fatal offline; local IndexedDB stays intact & retry runs on reconnect
+  } finally {
+    relayPullInFlight.delete(key);
+    if (relayPullPending.has(key)) {
+      relayPullPending.delete(key);
+      void syncChatFromRelay(chatId, myUid, relaySeq, participants);
+    }
+  }
+}
 
 export function subscribeChats(
   myUid: string,
@@ -765,6 +1210,10 @@ export function subscribeChats(
   let retryTimer: number | null = null;
   let innerUnsub: Unsubscribe | null = null;
 
+  // 1) Immediately stream chats from permanent Local IndexedDB (zero blank screen offline!)
+  const unsubLocal = subscribeLocalChats(myUid, onUpdate);
+
+  // 2) Merge remote chat metadata & pull relay updates (NEVER delete local chats if missing!)
   const attach = () => {
     if (cancelled) return;
     const q = query(collection(db, 'chats'), where('participants', 'array-contains', myUid));
@@ -772,7 +1221,7 @@ export function subscribeChats(
       q,
       { includeMetadataChanges: true },
       (snap) => {
-        const threads: ChatThread[] = snap.docs.map((d) => {
+        snap.docs.forEach((d) => {
           const data = d.data();
           const isGroup = Boolean(data.isGroup);
           const participants = (data.participants as string[]) ?? [];
@@ -798,14 +1247,10 @@ export function subscribeChats(
             : Number(typingMap[peerUid] ?? 0);
           const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
           const clearedMap = (data.clearedAt as Record<string, unknown>) ?? {};
-          const clearedAtMs = toMillis(clearedMap[myUid]);
-          const clearedAll = clearedAtMs > 0 && (lastMs === 0 || lastMs <= clearedAtMs);
-          const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
-          const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
-            ? 'sending'
-            : serverStatus;
+          const clearedAtMs = data.clearedAt && clearedMap[myUid] ? toMillis(clearedMap[myUid]) : 0;
+          const remoteRelaySeq = Number(data.relaySeq ?? 0);
 
-          return {
+          void upsertRemoteChatMetadata(myUid, {
             id: d.id,
             peerUid: isGroup ? undefined : peerUid,
             participants,
@@ -820,22 +1265,22 @@ export function subscribeChats(
             createdBy: isGroup ? (data.createdBy as string | undefined) : undefined,
             online: Boolean(!isGroup && peer?.online),
             lastSeen: isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
-            unreadCount: clearedAll ? 0 : Number(unreadMap[myUid] ?? 0),
-            lastMessageText: clearedAll ? '' : (data.lastMessageText as string) || '',
-            lastMessageTime: !clearedAll && data.lastMessageText ? formatClockFromMs(lastMs) : '',
-            lastMessageSenderId: clearedAll ? '' : (data.lastMessageSenderId as string) || '',
-            lastMessageStatus,
-            lastMessageAt: lastMs,
-            lastMessageId: clearedAll ? '' : (data.lastMessageId as string) || '',
-            lastMessagePending: d.metadata.hasPendingWrites,
-            clearedAtMs,
+            remoteUnreadCount: Number(unreadMap[myUid] ?? 0),
+            remoteLastMessageText: (data.lastMessageText as string) || '',
+            remoteLastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
+            remoteLastMessageSenderId: (data.lastMessageSenderId as string) || '',
+            remoteLastMessageStatus: (data.lastMessageStatus as MessageStatus) || 'sent',
+            remoteLastMessageAt: lastMs,
+            remoteLastMessageId: (data.lastMessageId as string) || '',
+            remoteClearedAtMs: clearedAtMs,
             peerTypingAt,
-            messages: [],
-          };
+            remoteRelaySeq,
+          }).then(({ needRelaySync }) => {
+            if (needRelaySync && !cancelled) {
+              void syncChatFromRelay(d.id, myUid, remoteRelaySeq, participants);
+            }
+          });
         });
-
-        threads.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
-        onUpdate(threads);
       },
       (err) => {
         onError?.(err);
@@ -855,6 +1300,7 @@ export function subscribeChats(
     cancelled = true;
     if (retryTimer !== null) window.clearTimeout(retryTimer);
     innerUnsub?.();
+    unsubLocal();
   };
 }
 
@@ -862,78 +1308,35 @@ export function subscribeMessages(
   chatId: string,
   onUpdate: (messages: ChatMessage[]) => void,
   myUid?: string,
-  clearedAtMs = 0
+  _clearedAtMs = 0
 ): Unsubscribe {
+  if (!myUid) return () => {};
+  // 1) Primary source of truth: permanent Local IndexedDB!
+  const unsubLocal = subscribeLocalMessages(myUid, chatId, onUpdate);
+
+  // 2) Background live relay listener ingests incoming msgs, receipts & revokes into IndexedDB.
+  //    NEVER treats Firebase doc removals as local chat history deletion!
   const q = query(
     collection(db, 'chats', chatId, 'messages'),
     orderBy('createdAt', 'asc'),
-    limit(150)
+    limit(500)
   );
-  return onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
-    const msgs: ChatMessage[] = snap.docs
-      .filter((d) => {
-        const data = d.data();
-        const deletedFor = data.deletedFor;
-        if (myUid && Array.isArray(deletedFor) && deletedFor.includes(myUid)) {
-          return false;
-        }
-        if (clearedAtMs > 0) {
-          const ms = toMillis(data.createdAt);
-          if (ms > 0 && ms <= clearedAtMs) {
-            return false;
-          }
-        }
-        return true;
-      })
-      .map((d) => {
-        const data = d.data();
-        const ms = toMillis(data.createdAt);
-        const serverStatus = (data.status as MessageStatus) || 'sent';
-        const status: MessageStatus = d.metadata.hasPendingWrites ? 'sending' : serverStatus;
-        return {
-          id: d.id,
-          senderId: (data.senderId as string) || '',
-          senderName: data.senderName as string | undefined,
-          text: data.text as string | undefined,
-          stickerId: data.stickerId as string | undefined,
-          attachment: data.attachment as MessageAttachment | undefined,
-          createdAt: ms,
-          time: formatClockFromMs(ms),
-          status,
-          deletedFor: Array.isArray(data.deletedFor) ? (data.deletedFor as string[]) : undefined,
-        };
-      });
-    onUpdate(msgs);
+  const unsubRemote = onSnapshot(q, async (snap) => {
+    const activeDocs = snap.docChanges()
+      .filter((c) => c.type !== 'removed')
+      .map((c) => c.doc);
+    if (activeDocs.length === 0) return;
+    const localChat = await getLocalChatRecord(myUid, chatId);
+    await ingestRelayDocs(chatId, myUid, activeDocs, localChat?.participants ?? []);
   });
-}
 
-function applyBumpChatMetaToBatch(
-  batch: ReturnType<typeof writeBatch>,
-  chatId: string,
-  senderUid: string,
-  peerUid: string | undefined,
-  preview: string,
-  groupParticipants: string[] | undefined,
-  messageId: string
-): void {
-  const updates: Record<string, unknown> = {
-    lastMessageText: preview,
-    lastMessageSenderId: senderUid,
-    lastMessageStatus: 'sent',
-    lastMessageAt: serverTimestamp(),
-    lastMessageId: messageId,
-    [`typing.${senderUid}`]: 0,
+  // Also kick a one-shot relay catch-up so nothing already sitting on server is missed
+  void syncChatFromRelay(chatId, myUid);
+
+  return () => {
+    unsubRemote();
+    unsubLocal();
   };
-  if (groupParticipants && groupParticipants.length > 0) {
-    groupParticipants.forEach((uid) => {
-      if (uid && uid !== senderUid) {
-        updates[`unread.${uid}`] = increment(1);
-      }
-    });
-  } else if (peerUid && peerUid !== senderUid) {
-    updates[`unread.${peerUid}`] = increment(1);
-  }
-  batch.update(doc(db, 'chats', chatId), updates);
 }
 
 export async function setChatTyping(
@@ -946,6 +1349,22 @@ export async function setChatTyping(
   }).catch(() => {});
 }
 
+async function resolveRecipients(
+  chatId: string,
+  senderUid: string,
+  peerUid: string | undefined,
+  groupParticipants?: string[]
+): Promise<string[]> {
+  if (groupParticipants && groupParticipants.length > 0) {
+    return Array.from(new Set(groupParticipants.filter((u) => u && u !== senderUid)));
+  }
+  if (peerUid && peerUid !== senderUid) {
+    return [peerUid];
+  }
+  const localChat = await getLocalChatRecord(senderUid, chatId);
+  return (localChat?.participants ?? []).filter((u) => u && u !== senderUid);
+}
+
 export async function sendTextMessage(
   chatId: string,
   sender: UserProfile,
@@ -956,20 +1375,26 @@ export async function sendTextMessage(
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'message');
   }
-  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
-  const batch = writeBatch(db);
-  batch.set(msgRef, {
-    senderId: sender.uid,
+  const msgId = createUniqueMessageId();
+  const createdAt = Date.now();
+  const pendingFor = await resolveRecipients(chatId, sender.uid, peerUid, groupParticipants);
+
+  // Step 1: Permanently save outgoing message + upload retry job in Local IndexedDB FIRST!
+  await saveOutgoingMessageAndQueueUpload({
+    ownerUid: sender.uid,
+    chatId,
+    msgId,
     senderName: sender.name,
     text,
-    status: 'sent',
-    createdAt: serverTimestamp(),
+    createdAt,
+    pendingFor,
+    peerUid,
+    participants: groupParticipants,
+    isGroup: Boolean(groupParticipants && groupParticipants.length > 0),
   });
-  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, text, groupParticipants, msgRef.id);
-  // Persist push job BEFORE awaiting commit so offline app-close never loses the push trigger
-  enqueueMessagePush(chatId, msgRef.id, true);
-  await batch.commit();
-  void flushPushQueue();
+
+  // Step 2: Upload asynchronously via durable outbox (works offline & retries automatically!)
+  void flushLocalOutbox(sender.uid);
 }
 
 export async function sendStickerMessage(
@@ -977,26 +1402,30 @@ export async function sendStickerMessage(
   sender: UserProfile,
   peerUid: string | undefined,
   stickerId: string,
-  stickerLabel: string,
+  _stickerLabel: string,
   groupParticipants?: string[]
 ): Promise<void> {
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'sticker');
   }
-  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
-  const preview = `Sticker: ${stickerLabel}`;
-  const batch = writeBatch(db);
-  batch.set(msgRef, {
-    senderId: sender.uid,
+  const msgId = createUniqueMessageId();
+  const createdAt = Date.now();
+  const pendingFor = await resolveRecipients(chatId, sender.uid, peerUid, groupParticipants);
+
+  await saveOutgoingMessageAndQueueUpload({
+    ownerUid: sender.uid,
+    chatId,
+    msgId,
     senderName: sender.name,
     stickerId,
-    status: 'sent',
-    createdAt: serverTimestamp(),
+    createdAt,
+    pendingFor,
+    peerUid,
+    participants: groupParticipants,
+    isGroup: Boolean(groupParticipants && groupParticipants.length > 0),
   });
-  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
-  enqueueMessagePush(chatId, msgRef.id, true);
-  await batch.commit();
-  void flushPushQueue();
+
+  void flushLocalOutbox(sender.uid);
 }
 
 export function fileToDataUrl(file: File): Promise<string> {
@@ -1064,47 +1493,33 @@ export async function sendFileMessage(
     ...(duration ? { duration } : {}),
   };
 
-  const msgRef = doc(collection(db, 'chats', chatId, 'messages'));
-  const preview = kind === 'audio' ? `Voice note (${duration || sizeStr})` : `File: ${file.name}`;
-  const batch = writeBatch(db);
-  batch.set(msgRef, {
-    senderId: sender.uid,
+  const msgId = createUniqueMessageId();
+  const createdAt = Date.now();
+  const pendingFor = await resolveRecipients(chatId, sender.uid, peerUid, groupParticipants);
+
+  await saveOutgoingMessageAndQueueUpload({
+    ownerUid: sender.uid,
+    chatId,
+    msgId,
     senderName: sender.name,
     attachment,
-    status: 'sent',
-    createdAt: serverTimestamp(),
+    createdAt,
+    pendingFor,
+    peerUid,
+    participants: groupParticipants,
+    isGroup: Boolean(groupParticipants && groupParticipants.length > 0),
   });
-  applyBumpChatMetaToBatch(batch, chatId, sender.uid, peerUid, preview, groupParticipants, msgRef.id);
-  enqueueMessagePush(chatId, msgRef.id, true);
-  await batch.commit();
-  void flushPushQueue();
+
+  void flushLocalOutbox(sender.uid);
   return { usedStorage };
 }
 
-export async function markChatDelivered(chatId: string, myUid: string): Promise<void> {
-  try {
-    const snap = await getDocs(
-      query(
-        collection(db, 'chats', chatId, 'messages'),
-        where('status', '==', 'sent'),
-        limit(40)
-      )
-    );
-    const toDeliver = snap.docs.filter((d) => d.data().senderId !== myUid);
-    if (toDeliver.length > 0) {
-      const batch = writeBatch(db);
-      toDeliver.forEach((d) => batch.update(d.ref, { status: 'delivered' }));
-      await batch.commit();
-    }
-    const chatRef = doc(db, 'chats', chatId);
-    const chatSnap = await getDoc(chatRef);
-    const cd = chatSnap.data();
-    if (cd && cd.lastMessageSenderId !== myUid && cd.lastMessageStatus === 'sent') {
-      await updateDoc(chatRef, { lastMessageStatus: 'delivered' });
-    }
-  } catch {
-    // Non-fatal
-  }
+/**
+ * Legacy no-op: delivery acknowledgements are emitted EXCLUSIVELY inside
+ * `saveIncomingMessageAndQueueAck` AFTER IndexedDB `tx.oncomplete` succeeds!
+ */
+export async function markChatDelivered(_chatId: string, _myUid: string): Promise<void> {
+  // Intentionally empty — push notifications or chat previews never trigger delivered acks.
 }
 
 export async function markChatRead(
@@ -1112,39 +1527,13 @@ export async function markChatRead(
   myUid: string,
   sendReadReceipts = true
 ): Promise<void> {
+  const changed = await markLocalMessagesReadAndQueueReceipts(myUid, chatId, sendReadReceipts);
+  if (!changed) return;
   await updateDoc(doc(db, 'chats', chatId), {
     [`unread.${myUid}`]: 0,
   }).catch(() => {});
-  const nextStatus: MessageStatus = sendReadReceipts ? 'read' : 'delivered';
-  try {
-    const snap = await getDocs(
-      query(
-        collection(db, 'chats', chatId, 'messages'),
-        where('status', 'in', ['sent', 'delivered']),
-        limit(50)
-      )
-    );
-    const toUpdate = snap.docs.filter(
-      (d) => d.data().senderId !== myUid && d.data().status !== nextStatus
-    );
-    if (toUpdate.length > 0) {
-      const batch = writeBatch(db);
-      toUpdate.forEach((d) => batch.update(d.ref, { status: nextStatus }));
-      await batch.commit();
-    }
-    const chatRef = doc(db, 'chats', chatId);
-    const chatSnap = await getDoc(chatRef);
-    const cd = chatSnap.data();
-    if (
-      cd &&
-      cd.lastMessageSenderId !== myUid &&
-      cd.lastMessageStatus !== 'read' &&
-      (nextStatus === 'read' || cd.lastMessageStatus === 'sent')
-    ) {
-      await updateDoc(chatRef, { lastMessageStatus: nextStatus });
-    }
-  } catch {
-    // Non-fatal
+  if (sendReadReceipts) {
+    void flushLocalOutbox(myUid);
   }
 }
 
@@ -1153,9 +1542,7 @@ export async function deleteMessageForMe(
   msgId: string,
   myUid: string
 ): Promise<void> {
-  await updateDoc(doc(db, 'chats', chatId, 'messages', msgId), {
-    deletedFor: arrayUnion(myUid),
-  });
+  await markLocalDeletedForMe(myUid, chatId, [msgId]);
 }
 
 export async function deleteMessagesForMe(
@@ -1163,68 +1550,27 @@ export async function deleteMessagesForMe(
   msgIds: string[],
   myUid: string
 ): Promise<void> {
-  if (!msgIds.length) return;
-  for (let i = 0; i < msgIds.length; i += 400) {
-    const batch = writeBatch(db);
-    msgIds.slice(i, i + 400).forEach((id) => {
-      batch.update(doc(db, 'chats', chatId, 'messages', id), {
-        deletedFor: arrayUnion(myUid),
-      });
-    });
-    await batch.commit();
-  }
+  await markLocalDeletedForMe(myUid, chatId, msgIds);
 }
 
-async function syncChatPreviewAfterDelete(chatId: string): Promise<void> {
-  try {
-    const latestSnap = await getDocs(
-      query(collection(db, 'chats', chatId, 'messages'), orderBy('createdAt', 'desc'), limit(1))
-    );
-    if (latestSnap.empty) {
-      await updateDoc(doc(db, 'chats', chatId), {
-        lastMessageText: '',
-        lastMessageSenderId: '',
-        lastMessageId: '',
-        lastMessageStatus: 'sent',
-      });
-    } else {
-      const m = latestSnap.docs[0].data();
-      const preview = m.text
-        ? String(m.text)
-        : m.stickerId
-          ? 'Sticker'
-          : m.attachment?.kind === 'audio'
-            ? `Voice note (${m.attachment.duration || m.attachment.fileSize || ''})`
-            : m.attachment?.fileName
-              ? `File: ${m.attachment.fileName}`
-              : '';
-      await updateDoc(doc(db, 'chats', chatId), {
-        lastMessageText: preview,
-        lastMessageSenderId: String(m.senderId || ''),
-        lastMessageId: latestSnap.docs[0].id,
-        lastMessageStatus: (m.status as MessageStatus) || 'sent',
-        lastMessageAt: m.createdAt || serverTimestamp(),
-      });
-    }
-  } catch {
-    // Non-fatal
-  }
-}
-
+/**
+ * Intentional "Delete for everyone": tombstones locally, removes undelivered doc if
+ * still in Firebase, AND sends a separate durable `kind: 'revoke'` event so peers
+ * remove the message from their local DB even after automatic server cleanup!
+ */
 export async function deleteRemoteMessage(
   chatId: string,
   msgId: string,
   myUid?: string
 ): Promise<void> {
-  const ref = doc(db, 'chats', chatId, 'messages', msgId);
-  if (myUid) {
-    const snap = await getDoc(ref);
-    if (snap.exists() && snap.data()?.senderId !== myUid) {
-      throw new Error('You can only delete your own messages for everyone.');
-    }
+  if (!myUid) return;
+  const localMsg = await getLocalMessageRecord(myUid, chatId, msgId);
+  if (!localMsg || localMsg.senderId !== myUid) {
+    throw new Error('You can only delete your own messages for everyone.');
   }
-  await deleteDoc(ref);
-  await syncChatPreviewAfterDelete(chatId);
+  const localChat = await getLocalChatRecord(myUid, chatId);
+  await markLocalRevokedByMeAndQueue(myUid, chatId, [msgId], localChat?.participants ?? []);
+  void flushLocalOutbox(myUid);
 }
 
 export async function deleteRemoteMessages(
@@ -1233,38 +1579,34 @@ export async function deleteRemoteMessages(
   myUid: string
 ): Promise<number> {
   if (!msgIds.length) return 0;
-  const refsToDelete: ReturnType<typeof doc>[] = [];
-  for (const id of msgIds) {
-    const ref = doc(db, 'chats', chatId, 'messages', id);
-    const snap = await getDoc(ref);
-    if (snap.exists() && snap.data()?.senderId === myUid) {
-      refsToDelete.push(ref);
-    }
-  }
-  if (!refsToDelete.length) {
+  const localChat = await getLocalChatRecord(myUid, chatId);
+  const count = await markLocalRevokedByMeAndQueue(
+    myUid,
+    chatId,
+    msgIds,
+    localChat?.participants ?? []
+  );
+  if (count === 0) {
     throw new Error('You can only delete your own messages for everyone.');
   }
-  for (let i = 0; i < refsToDelete.length; i += 400) {
-    const batch = writeBatch(db);
-    refsToDelete.slice(i, i + 400).forEach((r) => batch.delete(r));
-    await batch.commit();
-  }
-  await syncChatPreviewAfterDelete(chatId);
-  return refsToDelete.length;
+  void flushLocalOutbox(myUid);
+  return count;
 }
 
 /**
- * Per-user clear chat: records server-authoritative `clearedAt.{myUid}` so clearing
- * NEVER removes messages or Home previews for the other person in the chat.
+ * Per-user clear chat: clears local IndexedDB messages up to now and records
+ * `clearedAt.{myUid}` so clearing NEVER removes messages for the friend.
  */
 export async function clearRemoteChat(chatId: string, myUid: string): Promise<void> {
   if (!myUid) {
     throw new Error('Sign in required to clear chat.');
   }
+  const now = Date.now();
+  await clearLocalChat(myUid, chatId, now);
   await updateDoc(doc(db, 'chats', chatId), {
     [`clearedAt.${myUid}`]: serverTimestamp(),
     [`unread.${myUid}`]: 0,
-  });
+  }).catch(() => {});
 }
 
 export async function removeFriendAndChat(
@@ -1272,22 +1614,30 @@ export async function removeFriendAndChat(
   chatId: string,
   peerUid?: string
 ): Promise<void> {
-  // Remove friend entry (non-fatal if absent)
+  const now = Date.now();
+  await deleteLocalChat(myUid, chatId, now);
   if (peerUid) {
     await deleteDoc(doc(db, 'users', myUid, 'friends', peerUid)).catch(() => {});
+    // Keep the peer's chat doc & undelivered messages intact! Only mark my cleared watermark.
+    await updateDoc(doc(db, 'chats', chatId), {
+      [`clearedAt.${myUid}`]: serverTimestamp(),
+      [`unread.${myUid}`]: 0,
+    }).catch(() => {});
+    return;
   }
-
-  // Delete all messages inside the chat in chunks of 400
-  const msgsSnap = await getDocs(collection(db, 'chats', chatId, 'messages'));
-  for (let i = 0; i < msgsSnap.docs.length; i += 400) {
-    const batch = writeBatch(db);
-    msgsSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
-    await batch.commit();
+  // Empty group cleanup only when no participants remain
+  const msgsSnap = await getDocs(collection(db, 'chats', chatId, 'messages')).catch(() => null);
+  if (msgsSnap) {
+    for (let i = 0; i < msgsSnap.docs.length; i += 400) {
+      const batch = writeBatch(db);
+      msgsSnap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+      await batch.commit().catch(() => {});
+    }
   }
-
-  // Delete the chat document itself so it disappears cleanly from the Home list
-  await deleteDoc(doc(db, 'chats', chatId));
+  await deleteDoc(doc(db, 'chats', chatId)).catch(() => {});
 }
+
+export { getLocalMessages };
 
 // ---------------------------------------------------------------------------
 // REAL VOICE & VIDEO CALLS (WebRTC + Firestore Signaling + ICE Queue)

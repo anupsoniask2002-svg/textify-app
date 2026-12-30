@@ -153,12 +153,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.4 with APK & AAB
+      - name: Publish GitHub Release v1.1.5 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.4
-          name: Textify v1.1.4
-          body: "Textify v1.1.4 (hotfix) — Removes duplicate IME bottom inset padding in MainActivity.java that caused a giant dark gray gap above Gboard in v1.1.3. Keeps adjustResize + interactive-widget=resizes-content + all v1.1.3 fixes intact. Signed with the exact same permanent Textify key and bumped to versionCode 10104 so it installs directly over v1.1.3 without uninstalling."
+          tag_name: v1.1.5
+          name: Textify v1.1.5
+          body: "Textify v1.1.5 — Fixes automatic message disappearance while keeping Firebase as a temporary delivery relay. Uses persistent user-scoped IndexedDB as the sole UI source of truth, saves outgoing messages before uploading, durably saves incoming messages before sending verified delivery acks, deletes Firebase message docs only after all recipients acknowledge local storage, keeps delivered/read ticks and Delete-for-everyone revocations independent of message deletion, adds durable outbox retries & duplicate prevention, and stops FCM push arrival alone from marking messages delivered. Signed with the exact same permanent Textify key (versionCode 10105) so it installs directly over v1.1.4/v1.1.3."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

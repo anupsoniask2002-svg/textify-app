@@ -5,6 +5,7 @@ import {
   addGroupMembers,
   answerLiveWebRtcCall,
   clearRemoteChat,
+  configureRelayHooks,
   createGroupChat,
   deleteCallRecord,
   deleteCurrentAccount,
@@ -14,12 +15,12 @@ import {
   deleteRemoteMessages,
   ensureUserProfile,
   findUserByQuery,
+  flushLocalOutbox,
   getCallById,
   isSignupInProgress,
   leaveGroupChat,
   loginWithEmail,
   logoutUser,
-  markChatDelivered,
   markChatRead,
   openOrCreateDirectChat,
   registerUserDeviceToken,
@@ -46,6 +47,7 @@ import {
   updateUserDeviceCallAlerts,
   type LiveCallController,
 } from './services/firebaseService';
+import { deleteOwnerLocalData, openLocalDb } from './services/localDb';
 import { loadLocalState, saveLocalState } from './services/storage';
 import { clearAllLockData } from './services/lock';
 import { playMessageChime, triggerHaptic, unlockAudio } from './services/imageUtils';
@@ -159,11 +161,15 @@ export const App: React.FC = () => {
   const seenChatTextsRef = useRef<Map<string, string>>(new Map());
   const seenChatMsgIdsRef = useRef<Map<string, string>>(new Map());
 
+  const chatsRef = useRef<ChatThread[]>(chats);
+  const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
+
   blockedIdsRef.current = blockedIds;
   settingsRef.current = settings;
   activeCallRef.current = activeCall;
   incomingCallRef.current = incomingCall;
   connectingPendingCallRef.current = connectingPendingCall;
+  chatsRef.current = chats;
   nativeFcmActiveRef.current = isNativeAndroid() && isPushRelayConfigured && fcmRegistered;
 
   const registerBackHandler = useCallback((fn: () => boolean) => {
@@ -355,7 +361,7 @@ export const App: React.FC = () => {
     }
   }, [splashDone, authReady, profile, emailVerified, route.name]);
 
-  // Subscribe to real-time chats, call history, and incoming WebRTC calls (verified users only)
+  // Subscribe to real-time chats (IndexedDB-first!), call history, and incoming WebRTC calls
   useEffect(() => {
     if (!profile || !emailVerified) return;
     chatsInitializedRef.current = false;
@@ -363,95 +369,60 @@ export const App: React.FC = () => {
     seenChatTimesRef.current.clear();
     seenChatTextsRef.current.clear();
     seenChatMsgIdsRef.current.clear();
+    notifiedMsgIdsRef.current.clear();
     requestSystemNotificationPermission();
+    void openLocalDb().then(() => flushLocalOutbox(profile.uid));
+
+    configureRelayHooks({
+      getActiveChatId: () => (document.hidden ? '' : activeChatIdRef.current),
+      getReadReceipts: () => settingsRef.current.readReceipts,
+      onIncomingMessage: ({ chatId, msgId, senderId, senderName, preview }) => {
+        if (!msgId || notifiedMsgIdsRef.current.has(msgId)) return;
+        notifiedMsgIdsRef.current.add(msgId);
+        if (notifiedMsgIdsRef.current.size > 400) {
+          const oldest = notifiedMsgIdsRef.current.values().next().value;
+          if (oldest) notifiedMsgIdsRef.current.delete(oldest);
+        }
+        const chatMeta = chatsRef.current.find((c) => c.id === chatId);
+        const peerId = chatMeta?.peerUid || senderId;
+        if (blockedIdsRef.current.includes(peerId) || blockedIdsRef.current.includes(senderId)) {
+          return;
+        }
+        if (activeChatIdRef.current === chatId && !document.hidden) return;
+        const cur = settingsRef.current;
+        const title = chatMeta?.name || senderName || 'Textify';
+        const body = preview || 'New message';
+        playMessageChime(cur.messageSounds);
+        triggerHaptic(cur.vibration, [100, 50, 100]);
+        if (!document.hidden) {
+          setMsgBanner({
+            id: Date.now() + Math.random(),
+            chatId,
+            senderName: title,
+            preview: body,
+            avatar: chatMeta?.avatar,
+          });
+        }
+        if (!nativeFcmActiveRef.current) {
+          void showSystemNotification({
+            title,
+            body,
+            chatId,
+            dedupKey: msgId,
+            isCall: false,
+            sound: cur.messageSounds,
+            vibrate: cur.vibration,
+          });
+        }
+      },
+    });
 
     const unsubChats = subscribeChats(
       profile.uid,
       (list) => {
         setChats(list);
         setChatsLoaded(true);
-
-        if (!chatsInitializedRef.current) {
-          // Seed initial timestamps/texts/IDs so opening the app never replays old alerts
-          list.forEach((c) => {
-            seenChatTimesRef.current.set(c.id, c.lastMessageAt ?? 0);
-            seenChatTextsRef.current.set(c.id, c.lastMessageText || '');
-            seenChatMsgIdsRef.current.set(c.id, c.lastMessageId || '');
-            if (
-              c.lastMessageSenderId &&
-              c.lastMessageSenderId !== profile.uid &&
-              c.lastMessageStatus === 'sent'
-            ) {
-              void markChatDelivered(c.id, profile.uid);
-            }
-          });
-          chatsInitializedRef.current = true;
-          return;
-        }
-
-        list.forEach((c) => {
-          const lastMs = c.lastMessageAt ?? 0;
-          const lastText = c.lastMessageText || '';
-          const lastMsgId = c.lastMessageId || '';
-          const prevMs = seenChatTimesRef.current.get(c.id) ?? 0;
-          const prevText = seenChatTextsRef.current.get(c.id) ?? '';
-          const prevMsgId = seenChatMsgIdsRef.current.get(c.id) ?? '';
-
-          // Deduplicate strictly by unique Firestore message doc ID when present so
-          // serverTimestamp resolution or tick updates ('sent' -> 'delivered' -> 'read')
-          // never trigger a second notification!
-          const changed = lastMsgId
-            ? lastMsgId !== prevMsgId && (prevMs === 0 || lastMs >= prevMs)
-            : lastMs > prevMs || (lastMs === prevMs && lastText !== prevText);
-          const isNewMessage =
-            !c.lastMessagePending &&
-            Boolean(lastText) &&
-            changed &&
-            Boolean(c.lastMessageSenderId) &&
-            c.lastMessageSenderId !== profile.uid &&
-            !blockedIdsRef.current.includes(c.peerUid || '');
-
-          if (
-            c.lastMessageSenderId &&
-            c.lastMessageSenderId !== profile.uid &&
-            c.lastMessageStatus === 'sent'
-          ) {
-            void markChatDelivered(c.id, profile.uid);
-          }
-
-          if (isNewMessage && (activeChatIdRef.current !== c.id || document.hidden)) {
-            const cur = settingsRef.current;
-            const dedupKey = lastMsgId || `${c.id}|${c.lastMessageSenderId}|${lastText}`;
-            playMessageChime(cur.messageSounds);
-            triggerHaptic(cur.vibration, [100, 50, 100]);
-            if (!document.hidden) {
-              setMsgBanner({
-                id: Date.now() + Math.random(),
-                chatId: c.id,
-                senderName: c.name,
-                preview: lastText,
-                avatar: c.avatar,
-              });
-            }
-            if (!nativeFcmActiveRef.current) {
-              void showSystemNotification({
-                title: c.name,
-                body: lastText,
-                chatId: c.id,
-                dedupKey,
-                isCall: false,
-                sound: cur.messageSounds,
-                vibrate: cur.vibration,
-              });
-            }
-          }
-
-          if (!c.lastMessagePending) {
-            seenChatTimesRef.current.set(c.id, lastMs);
-            seenChatTextsRef.current.set(c.id, lastText);
-            if (lastMsgId) seenChatMsgIdsRef.current.set(c.id, lastMsgId);
-          }
-        });
+        chatsInitializedRef.current = true;
       },
       (err) => showToast(`Chat sync error: ${err.message}`)
     );
@@ -797,6 +768,7 @@ export const App: React.FC = () => {
     const onOnline = () => {
       if (profile && emailVerified) {
         void reconnectFirestore();
+        void flushLocalOutbox(profile.uid);
         void flushPushQueue();
       }
     };
@@ -811,6 +783,7 @@ export const App: React.FC = () => {
         lockIfNeeded(awayMs);
         if (profile && emailVerified) {
           void setUserPresence(profile.uid, true).catch(() => {});
+          void flushLocalOutbox(profile.uid);
           void flushPushQueue();
           void setNativeActiveChatId(activeChatIdRef.current);
         }
@@ -835,6 +808,7 @@ export const App: React.FC = () => {
       });
       if (profile && emailVerified) {
         void setUserPresence(profile.uid, true).catch(() => {});
+        void flushLocalOutbox(profile.uid);
         void flushPushQueue();
         void setNativeActiveChatId(activeChatIdRef.current);
       }
@@ -1554,6 +1528,7 @@ export const App: React.FC = () => {
               setFcmRegistered(false);
               clearPushQueue();
               await clearNativePushPrefs();
+              await deleteOwnerLocalData(profile.uid);
               await deleteCurrentAccount(profile);
               setProfile(null);
               setEmailVerified(false);
