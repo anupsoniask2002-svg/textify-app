@@ -91,6 +91,13 @@ const ICE_SERVERS: RTCConfiguration = {
     { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun4.l.google.com:19302' },
   ],
+  iceCandidatePoolSize: 4,
+};
+
+const CALL_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
 };
 
 // Peer existence cache so sending messages never stalls on a slow/half-open extra getDoc() round-trip
@@ -1986,6 +1993,7 @@ export async function startLiveWebRtcCall(params: {
   me: UserProfile;
   callee: { uid: string; name: string; handle: string; avatar?: string };
   type: CallType;
+  isCancelled?: () => boolean;
   onRemoteStream: (stream: MediaStream) => void;
   onConnected: () => void;
   onRemoteEnded: () => void;
@@ -1995,14 +2003,46 @@ export async function startLiveWebRtcCall(params: {
   onPeerScreenSharing?: (sharing: boolean) => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
-    audio: true,
+    audio: CALL_AUDIO_CONSTRAINTS,
     video: params.type === 'video',
+  });
+  if (params.isCancelled?.()) {
+    localStream.getTracks().forEach((t) => t.stop());
+    throw new Error('Call cancelled');
+  }
+  localStream.getAudioTracks().forEach((t) => {
+    t.enabled = true;
   });
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const pendingIce: RTCIceCandidateInit[] = [];
   let offerSeq = 1;
   let answerSeqHandled = 0;
+  let ended = false;
+  let disposed = false;
+  let restartAttempted = false;
+  let disconnectTimer: number | null = null;
+  let failTimer: number | null = null;
+  let unsubCall: Unsubscribe | null = null;
+  let unsubAnswerIce: Unsubscribe | null = null;
+
+  const clearRecoveryTimers = () => {
+    if (disconnectTimer !== null) {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+    if (failTimer !== null) {
+      window.clearTimeout(failTimer);
+      failTimer = null;
+    }
+  };
+
+  const triggerRemoteEnded = () => {
+    if (disposed || ended) return;
+    ended = true;
+    clearRecoveryTimers();
+    params.onRemoteEnded();
+  };
 
   // Create bidirectional P2P DataChannel BEFORE createOffer so both caller and callee
   // can share their native Android screen over WebRTC with zero database load!
@@ -2011,6 +2051,7 @@ export async function startLiveWebRtcCall(params: {
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
     const incomingTrack = event.track;
+    incomingTrack.enabled = true;
     if (!remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
       remoteStream.addTrack(incomingTrack);
     }
@@ -2044,19 +2085,136 @@ export async function startLiveWebRtcCall(params: {
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
-      void addDoc(offerCandidatesCol, event.candidate.toJSON());
+      void addDoc(offerCandidatesCol, event.candidate.toJSON()).catch(() => {});
+    }
+  };
+
+  const attemptIceRestart = () => {
+    if (disposed || ended || restartAttempted) return;
+    if (pc.signalingState !== 'stable') return;
+    restartAttempted = true;
+    void (async () => {
+      try {
+        const restartOffer = await pc.createOffer({ iceRestart: true });
+        if (disposed || ended) return;
+        await pc.setLocalDescription(restartOffer);
+        offerSeq += 1;
+        await updateDoc(callDocRef, {
+          offer: { type: restartOffer.type, sdp: restartOffer.sdp },
+          offerSeq,
+        }).catch(() => {});
+      } catch {
+        // Grace timer below will cleanly end the call if media never recovers
+      }
+    })();
+    if (failTimer === null) {
+      failTimer = window.setTimeout(() => {
+        failTimer = null;
+        if (
+          !disposed &&
+          !ended &&
+          pc.iceConnectionState !== 'connected' &&
+          pc.iceConnectionState !== 'completed'
+        ) {
+          void updateCallStatus(callId, 'ended', 0);
+          triggerRemoteEnded();
+        }
+      }, 8000);
+    }
+  };
+
+  const handlePeerLinkState = (state: string) => {
+    if (disposed || ended) return;
+    if (state === 'connected' || state === 'completed') {
+      clearRecoveryTimers();
+      restartAttempted = false;
+      params.onConnected();
+      return;
+    }
+    if (state === 'closed') {
+      triggerRemoteEnded();
+      return;
+    }
+    if (state === 'failed') {
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      if (!restartAttempted) {
+        attemptIceRestart();
+      } else if (failTimer === null) {
+        failTimer = window.setTimeout(() => {
+          failTimer = null;
+          if (
+            !disposed &&
+            !ended &&
+            pc.iceConnectionState !== 'connected' &&
+            pc.iceConnectionState !== 'completed'
+          ) {
+            void updateCallStatus(callId, 'ended', 0);
+            triggerRemoteEnded();
+          }
+        }, 4000);
+      }
+      return;
+    }
+    if (state === 'disconnected' && disconnectTimer === null) {
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = null;
+        if (disposed || ended) return;
+        const st = pc.iceConnectionState;
+        if (st === 'disconnected' || st === 'failed') {
+          if (!restartAttempted) {
+            attemptIceRestart();
+          } else {
+            void updateCallStatus(callId, 'ended', 0);
+            triggerRemoteEnded();
+          }
+        }
+      }, 10_000);
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => handlePeerLinkState(pc.iceConnectionState);
+  pc.onconnectionstatechange = () => handlePeerLinkState(pc.connectionState);
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    clearRecoveryTimers();
+    screen.cleanupScreen();
+    unsubCall?.();
+    unsubAnswerIce?.();
+    localStream.getTracks().forEach((t) => t.stop());
+    try {
+      pc.close();
+    } catch {
+      // Ignore
     }
   };
 
   const offer = await pc.createOffer();
+  if (params.isCancelled?.()) {
+    cleanup();
+    throw new Error('Call cancelled');
+  }
   await pc.setLocalDescription(offer);
+  if (params.isCancelled?.()) {
+    cleanup();
+    throw new Error('Call cancelled');
+  }
 
   // Clean up any stale unanswered ringing call docs from this caller to the same callee
   void getDocs(query(collection(db, 'calls'), where('participants', 'array-contains', params.me.uid)))
     .then((oldSnap) => {
       oldSnap.docs.forEach((d) => {
         const od = d.data();
-        if (od.callerId === params.me.uid && od.calleeId === params.callee.uid && od.status === 'ringing') {
+        if (
+          d.id !== callId &&
+          od.callerId === params.me.uid &&
+          od.calleeId === params.callee.uid &&
+          od.status === 'ringing'
+        ) {
           void updateDoc(d.ref, { status: 'missed', endedAt: serverTimestamp() }).catch(() => {});
         }
       });
@@ -2084,31 +2242,48 @@ export async function startLiveWebRtcCall(params: {
     dateLabel: 'Today',
   });
 
+  if (params.isCancelled?.()) {
+    cleanup();
+    await updateCallStatus(callId, 'missed', 0);
+    throw new Error('Call cancelled');
+  }
+
   enqueueCallPush(callId);
 
   const flushIce = async () => {
-    while (pendingIce.length > 0 && pc.remoteDescription) {
+    while (pendingIce.length > 0 && pc.remoteDescription && !disposed) {
       const next = pendingIce.shift();
       if (next) await pc.addIceCandidate(new RTCIceCandidate(next)).catch(() => {});
     }
   };
 
-  const unsubCall = onSnapshot(callDocRef, async (snap) => {
+  unsubCall = onSnapshot(callDocRef, async (snap) => {
+    if (disposed) return;
+    if (!snap.exists()) {
+      triggerRemoteEnded();
+      return;
+    }
     const data = snap.data();
     if (!data) return;
     screen.syncRemoteSharer(data.screenSharerUid);
+    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
+      triggerRemoteEnded();
+      return;
+    }
     const remoteAnswerSeq = Number(data.answerSeq ?? 1);
     if (
       data.answer &&
-      (!pc.currentRemoteDescription || remoteAnswerSeq > answerSeqHandled)
+      (!pc.currentRemoteDescription ||
+        (remoteAnswerSeq > answerSeqHandled && pc.signalingState === 'have-local-offer'))
     ) {
       answerSeqHandled = remoteAnswerSeq;
       await pc.setRemoteDescription(new RTCSessionDescription(data.answer)).catch(() => {});
       await flushIce();
-      params.onConnected();
+      if (!disposed && !ended) params.onConnected();
     } else if (data.offer && Number(data.offerSeq ?? 0) > offerSeq) {
       offerSeq = Number(data.offerSeq);
       await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
+      await flushIce();
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
       answerSeqHandled = offerSeq;
@@ -2117,12 +2292,10 @@ export async function startLiveWebRtcCall(params: {
         answerSeq: offerSeq,
       }).catch(() => {});
     }
-    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
-      params.onRemoteEnded();
-    }
   });
 
-  const unsubAnswerIce = onSnapshot(answerCandidatesCol, (snap) => {
+  unsubAnswerIce = onSnapshot(answerCandidatesCol, (snap) => {
+    if (disposed) return;
     snap.docChanges().forEach((change) => {
       if (change.type === 'added') {
         const raw = change.doc.data() as RTCIceCandidateInit;
@@ -2134,14 +2307,6 @@ export async function startLiveWebRtcCall(params: {
       }
     });
   });
-
-  const cleanup = () => {
-    screen.cleanupScreen();
-    unsubCall();
-    unsubAnswerIce();
-    localStream.getTracks().forEach((t) => t.stop());
-    pc.close();
-  };
 
   return {
     callId,
@@ -2156,6 +2321,7 @@ export async function startLiveWebRtcCall(params: {
 
 export async function answerLiveWebRtcCall(params: {
   incoming: IncomingCallDoc;
+  isCancelled?: () => boolean;
   onRemoteStream: (stream: MediaStream) => void;
   onConnected: () => void;
   onRemoteEnded: () => void;
@@ -2165,18 +2331,50 @@ export async function answerLiveWebRtcCall(params: {
   onPeerScreenSharing?: (sharing: boolean) => void;
 }): Promise<LiveCallController> {
   const localStream = await navigator.mediaDevices.getUserMedia({
-    audio: true,
+    audio: CALL_AUDIO_CONSTRAINTS,
     video: params.incoming.type === 'video',
+  });
+  if (params.isCancelled?.()) {
+    localStream.getTracks().forEach((t) => t.stop());
+    throw new Error('Call cancelled');
+  }
+  localStream.getAudioTracks().forEach((t) => {
+    t.enabled = true;
   });
   const remoteStream = new MediaStream();
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const pendingIce: RTCIceCandidateInit[] = [];
   let offerSeqHandled = 1;
   let answerSeq = 1;
+  let ended = false;
+  let disposed = false;
+  let disconnectTimer: number | null = null;
+  let failTimer: number | null = null;
+  let unsubCall: Unsubscribe | null = null;
+  let unsubOfferIce: Unsubscribe | null = null;
+
+  const clearRecoveryTimers = () => {
+    if (disconnectTimer !== null) {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+    if (failTimer !== null) {
+      window.clearTimeout(failTimer);
+      failTimer = null;
+    }
+  };
+
+  const triggerRemoteEnded = () => {
+    if (disposed || ended) return;
+    ended = true;
+    clearRecoveryTimers();
+    params.onRemoteEnded();
+  };
 
   localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
   pc.ontrack = (event) => {
     const incomingTrack = event.track;
+    incomingTrack.enabled = true;
     if (!remoteStream.getTracks().some((t) => t.id === incomingTrack.id)) {
       remoteStream.addTrack(incomingTrack);
     }
@@ -2211,58 +2409,148 @@ export async function answerLiveWebRtcCall(params: {
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
-      void addDoc(answerCandidatesCol, event.candidate.toJSON());
+      void addDoc(answerCandidatesCol, event.candidate.toJSON()).catch(() => {});
+    }
+  };
+
+  const handlePeerLinkState = (state: string) => {
+    if (disposed || ended) return;
+    if (state === 'connected' || state === 'completed') {
+      clearRecoveryTimers();
+      params.onConnected();
+      return;
+    }
+    if (state === 'closed') {
+      triggerRemoteEnded();
+      return;
+    }
+    if (state === 'failed') {
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      if (failTimer === null) {
+        // Give caller's ICE restart offer a brief window before closing
+        failTimer = window.setTimeout(() => {
+          failTimer = null;
+          if (
+            !disposed &&
+            !ended &&
+            pc.iceConnectionState !== 'connected' &&
+            pc.iceConnectionState !== 'completed'
+          ) {
+            void updateCallStatus(params.incoming.callId, 'ended', 0);
+            triggerRemoteEnded();
+          }
+        }, 9000);
+      }
+      return;
+    }
+    if (state === 'disconnected' && disconnectTimer === null) {
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = null;
+        if (disposed || ended) return;
+        const st = pc.iceConnectionState;
+        if (st === 'disconnected' || st === 'failed') {
+          void updateCallStatus(params.incoming.callId, 'ended', 0);
+          triggerRemoteEnded();
+        }
+      }, 12_000);
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => handlePeerLinkState(pc.iceConnectionState);
+  pc.onconnectionstatechange = () => handlePeerLinkState(pc.connectionState);
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    clearRecoveryTimers();
+    screen.cleanupScreen();
+    unsubCall?.();
+    unsubOfferIce?.();
+    localStream.getTracks().forEach((t) => t.stop());
+    try {
+      pc.close();
+    } catch {
+      // Ignore
     }
   };
 
   const flushIce = async () => {
-    while (pendingIce.length > 0 && pc.remoteDescription) {
+    while (pendingIce.length > 0 && pc.remoteDescription && !disposed) {
       const next = pendingIce.shift();
       if (next) await pc.addIceCandidate(new RTCIceCandidate(next)).catch(() => {});
     }
   };
 
-  let callDataOffer = params.incoming.offer;
-  if (!callDataOffer) {
-    const snap = await getDoc(callDocRef);
-    if (!snap.exists()) {
-      localStream.getTracks().forEach((t) => t.stop());
-      pc.close();
-      throw new Error('This call has already ended.');
-    }
-    const rawData = snap.data();
-    if (rawData.status !== 'ringing') {
-      localStream.getTracks().forEach((t) => t.stop());
-      pc.close();
-      throw new Error('This call is no longer ringing.');
-    }
-    callDataOffer = rawData.offer as RTCSessionDescriptionInit | undefined;
-    if (!callDataOffer) {
-      localStream.getTracks().forEach((t) => t.stop());
-      pc.close();
-      throw new Error('Call connection data unavailable.');
-    }
+  // Always verify the call doc is still ringing on Firestore so answering right as the caller
+  // hangs up never resurrects a cancelled call on the callee side.
+  const snap = await getDoc(callDocRef);
+  if (params.isCancelled?.()) {
+    cleanup();
+    throw new Error('Call cancelled');
   }
+  if (!snap.exists()) {
+    cleanup();
+    throw new Error('This call has already ended.');
+  }
+  const rawData = snap.data();
+  if (rawData.status !== 'ringing') {
+    cleanup();
+    throw new Error('This call is no longer ringing.');
+  }
+  const callDataOffer = (rawData.offer as RTCSessionDescriptionInit | undefined) || params.incoming.offer;
+  if (!callDataOffer) {
+    cleanup();
+    throw new Error('Call connection data unavailable.');
+  }
+  offerSeqHandled = Number(rawData.offerSeq ?? 1);
+
   await pc.setRemoteDescription(new RTCSessionDescription(callDataOffer));
+  if (params.isCancelled?.()) {
+    cleanup();
+    throw new Error('Call cancelled');
+  }
   await flushIce();
   const answer = await pc.createAnswer();
   await pc.setLocalDescription(answer);
+  if (params.isCancelled?.()) {
+    cleanup();
+    throw new Error('Call cancelled');
+  }
 
   await updateDoc(callDocRef, {
     answer: { type: answer.type, sdp: answer.sdp },
-    answerSeq: 1,
+    answerSeq: offerSeqHandled,
     status: 'connected',
   });
+  answerSeq = offerSeqHandled;
+  if (params.isCancelled?.()) {
+    cleanup();
+    await updateCallStatus(params.incoming.callId, 'ended', 0);
+    throw new Error('Call cancelled');
+  }
   params.onConnected();
 
-  const unsubCall = onSnapshot(callDocRef, async (snap) => {
-    const data = snap.data();
+  unsubCall = onSnapshot(callDocRef, async (docSnap) => {
+    if (disposed) return;
+    if (!docSnap.exists()) {
+      triggerRemoteEnded();
+      return;
+    }
+    const data = docSnap.data();
     if (!data) return;
     screen.syncRemoteSharer(data.screenSharerUid);
+    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
+      triggerRemoteEnded();
+      return;
+    }
     const remoteOfferSeq = Number(data.offerSeq ?? 1);
     if (data.offer && remoteOfferSeq > offerSeqHandled) {
       offerSeqHandled = remoteOfferSeq;
       await pc.setRemoteDescription(new RTCSessionDescription(data.offer)).catch(() => {});
+      await flushIce();
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
       answerSeq = remoteOfferSeq;
@@ -2270,17 +2558,20 @@ export async function answerLiveWebRtcCall(params: {
         answer: { type: ans.type, sdp: ans.sdp },
         answerSeq: remoteOfferSeq,
       }).catch(() => {});
-    } else if (data.answer && Number(data.answerSeq ?? 0) > answerSeq) {
+    } else if (
+      data.answer &&
+      Number(data.answerSeq ?? 0) > answerSeq &&
+      pc.signalingState === 'have-local-offer'
+    ) {
       answerSeq = Number(data.answerSeq);
       await pc.setRemoteDescription(new RTCSessionDescription(data.answer)).catch(() => {});
-    }
-    if (data.status === 'ended' || data.status === 'declined' || data.status === 'missed') {
-      params.onRemoteEnded();
+      await flushIce();
     }
   });
 
-  const unsubOfferIce = onSnapshot(offerCandidatesCol, (snap) => {
-    snap.docChanges().forEach((change) => {
+  unsubOfferIce = onSnapshot(offerCandidatesCol, (iceSnap) => {
+    if (disposed) return;
+    iceSnap.docChanges().forEach((change) => {
       if (change.type === 'added') {
         const raw = change.doc.data() as RTCIceCandidateInit;
         if (pc.remoteDescription) {
@@ -2291,14 +2582,6 @@ export async function answerLiveWebRtcCall(params: {
       }
     });
   });
-
-  const cleanup = () => {
-    screen.cleanupScreen();
-    unsubCall();
-    unsubOfferIce();
-    localStream.getTracks().forEach((t) => t.stop());
-    pc.close();
-  };
 
   return {
     callId: params.incoming.callId,
@@ -2316,11 +2599,23 @@ export async function updateCallStatus(
   status: 'ended' | 'declined' | 'missed',
   durationSec = 0
 ): Promise<void> {
-  await updateDoc(doc(db, 'calls', callId), {
-    status,
-    durationSec,
-    endedAt: serverTimestamp(),
-  }).catch(() => {});
+  if (!callId || callId.startsWith('starting-')) return;
+  const delays = [0, 600, 1500];
+  for (let i = 0; i < delays.length; i += 1) {
+    if (delays[i] > 0) {
+      await new Promise((r) => window.setTimeout(r, delays[i]));
+    }
+    try {
+      await updateDoc(doc(db, 'calls', callId), {
+        status,
+        durationSec,
+        endedAt: serverTimestamp(),
+      });
+      return;
+    } catch {
+      // Retry transient network hiccups so peer never stays stranded on an ended call
+    }
+  }
 }
 
 export async function getCallById(callId: string): Promise<IncomingCallDoc | null> {

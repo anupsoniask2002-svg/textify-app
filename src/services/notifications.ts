@@ -59,6 +59,11 @@ interface TextifyNativePluginInterface {
   }) => Promise<{ saved: boolean; location: string }>;
   startScreenShare: () => Promise<{ started: boolean }>;
   stopScreenShare: () => Promise<void>;
+  setCallAudioRoute: (opts: { active: boolean; speaker: boolean }) => Promise<{
+    active?: boolean;
+    speaker?: boolean;
+    applied?: boolean;
+  }>;
   getFcmToken: () => Promise<{ token: string; deviceId: string }>;
   setActiveChatId: (opts: { chatId: string }) => Promise<void>;
   syncPushPrefs: (opts: {
@@ -361,6 +366,11 @@ export async function startNativeScreenShare(): Promise<boolean> {
 export async function stopNativeScreenShare(): Promise<void> {
   if (!isNativeAndroid()) return;
   await TextifyNative.stopScreenShare().catch(() => {});
+}
+
+export async function setNativeCallAudioRoute(active: boolean, speaker: boolean): Promise<void> {
+  if (!isNativeAndroid()) return;
+  await TextifyNative.setCallAudioRoute({ active, speaker }).catch(() => {});
 }
 
 export async function listenNativeScreenShare(handlers: {
