@@ -82,6 +82,18 @@ interface TextifyNativePluginInterface {
   clearPushPrefs: () => Promise<void>;
   canUseFullScreenIntent: () => Promise<{ allowed: boolean }>;
   requestFullScreenIntentPermission: () => Promise<void>;
+  getAppVersionInfo: () => Promise<{ versionName: string; versionCode: number }>;
+  canInstallUpdates: () => Promise<{ allowed: boolean }>;
+  openInstallPermissionSettings: () => Promise<void>;
+  downloadUpdate: (opts: {
+    url: string;
+    expectedSize?: number;
+  }) => Promise<{ downloaded: boolean; size: number; canInstall: boolean }>;
+  installDownloadedUpdate: () => Promise<{
+    launched: boolean;
+    needsPermission?: boolean;
+    error?: string;
+  }>;
   addListener(
     eventName: 'screenFrame',
     cb: (ev: { data: string }) => void
@@ -93,6 +105,10 @@ interface TextifyNativePluginInterface {
   addListener(
     eventName: 'fcmToken',
     cb: (ev: { token: string; deviceId: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'updateProgress',
+    cb: (ev: { received: number; total: number; percent: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -388,6 +404,76 @@ export async function listenNativeScreenShare(handlers: {
     void h1.remove();
     void h2.remove();
   };
+}
+
+export async function getNativeAppVersionInfo(): Promise<{
+  versionName: string;
+  versionCode: number;
+} | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    return await TextifyNative.getAppVersionInfo();
+  } catch {
+    return null;
+  }
+}
+
+export async function canInstallNativeUpdates(): Promise<boolean> {
+  if (!isNativeAndroid()) return false;
+  try {
+    const res = await TextifyNative.canInstallUpdates();
+    return Boolean(res?.allowed);
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeInstallPermissionSettings(): Promise<void> {
+  if (!isNativeAndroid()) return;
+  await TextifyNative.openInstallPermissionSettings().catch(() => {});
+}
+
+export async function downloadNativeUpdate(
+  url: string,
+  expectedSize = 0
+): Promise<{ downloaded: boolean; size: number; canInstall: boolean }> {
+  return TextifyNative.downloadUpdate({ url, expectedSize });
+}
+
+export async function installNativeDownloadedUpdate(): Promise<{
+  launched: boolean;
+  needsPermission?: boolean;
+  error?: string;
+}> {
+  if (!isNativeAndroid()) return { launched: false, error: 'Unsupported platform' };
+  try {
+    return await TextifyNative.installDownloadedUpdate();
+  } catch (err) {
+    return {
+      launched: false,
+      error: err instanceof Error ? err.message : 'Could not open installer',
+    };
+  }
+}
+
+export async function listenNativeUpdateProgress(
+  cb: (ev: { received: number; total: number; percent: number }) => void
+): Promise<() => void> {
+  if (!isNativeAndroid()) return () => {};
+  try {
+    const handle = await TextifyNative.addListener('updateProgress', (ev) => {
+      cb({
+        received: Number(ev?.received ?? 0),
+        total: Number(ev?.total ?? 0),
+        percent: Number(ev?.percent ?? 0),
+      });
+    });
+    return () => {
+      void handle.remove();
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 export const SUPPORT_EMAIL = 'anupsoni.in@gmail.com';
