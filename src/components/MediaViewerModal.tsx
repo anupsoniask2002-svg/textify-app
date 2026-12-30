@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   Check,
@@ -22,6 +22,9 @@ interface MediaViewerModalProps {
   onSave: (attachment: MessageAttachment) => Promise<void>;
   onToast: (msg: string) => void;
 }
+
+const MIN_SCALE = 1;
+const MAX_SCALE = 4.5;
 
 async function decodeAttachmentText(url: string): Promise<string> {
   if (url.startsWith('data:')) {
@@ -48,7 +51,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   onSave,
   onToast,
 }) => {
-  const [zoomed, setZoomed] = useState(false);
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [dismissDy, setDismissDy] = useState(0);
+  const [isInteracting, setIsInteracting] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [savedOk, setSavedOk] = useState(false);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -56,10 +63,72 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const [textLoading, setTextLoading] = useState(false);
   const [wrapLines, setWrapLines] = useState(true);
 
+  const stageRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const scaleRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+  const dismissDyRef = useRef(0);
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const dragStartRef = useRef<{
+    x: number;
+    y: number;
+    panX: number;
+    panY: number;
+    moved: boolean;
+  } | null>(null);
+  const pinchStartRef = useRef<{
+    dist: number;
+    scale: number;
+    midX: number;
+    midY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+
+  scaleRef.current = scale;
+  panRef.current = pan;
+  dismissDyRef.current = dismissDy;
+
   const att = target?.attachment;
 
+  const clampPan = useCallback((x: number, y: number, s: number) => {
+    const stage = stageRef.current;
+    const img = imgRef.current;
+    if (!stage || !img || s <= 1.01) return { x: 0, y: 0 };
+    const vw = stage.clientWidth;
+    const vh = stage.clientHeight;
+    const natW = img.naturalWidth || vw;
+    const natH = img.naturalHeight || vh;
+    const fitRatio = Math.min(vw / natW, vh / natH);
+    const rw = natW * fitRatio;
+    const rh = natH * fitRatio;
+    const maxX = Math.max(0, (rw * s - vw) / 2);
+    const maxY = Math.max(0, (rh * s - vh) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  const applyView = useCallback(
+    (nextScale: number, nextX: number, nextY: number) => {
+      const clampedScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, nextScale));
+      const clampedPan = clampPan(nextX, nextY, clampedScale);
+      setScale(clampedScale);
+      setPan(clampedPan);
+    },
+    [clampPan]
+  );
+
   useEffect(() => {
-    setZoomed(false);
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+    setDismissDy(0);
+    setIsInteracting(false);
+    pointersRef.current.clear();
+    dragStartRef.current = null;
+    pinchStartRef.current = null;
     setSaving(false);
     setSavedOk(false);
     setTextContent(null);
@@ -100,17 +169,153 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     }
   };
 
+  const handleImagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    setIsInteracting(true);
+
+    if (pointersRef.current.size === 2) {
+      const [a, b] = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      pinchStartRef.current = {
+        dist,
+        scale: scaleRef.current,
+        midX: (a.x + b.x) / 2,
+        midY: (a.y + b.y) / 2,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+      };
+      dragStartRef.current = null;
+      setDismissDy(0);
+    } else if (pointersRef.current.size === 1) {
+      dragStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+        moved: false,
+      };
+      pinchStartRef.current = null;
+    }
+  };
+
+  const handleImagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const [a, b] = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const midX = (a.x + b.x) / 2;
+      const midY = (a.y + b.y) / 2;
+      const p0 = pinchStartRef.current;
+      const ratio = dist / p0.dist;
+      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, p0.scale * ratio));
+      const stage = stageRef.current;
+      const rect = stage?.getBoundingClientRect();
+      const cx = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+      const cy = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+      const factor = nextScale / p0.scale;
+      const nextX = midX - cx - (p0.midX - cx - p0.panX) * factor;
+      const nextY = midY - cy - (p0.midY - cy - p0.panY) * factor;
+      applyView(nextScale, nextX, nextY);
+      return;
+    }
+
+    const d0 = dragStartRef.current;
+    if (pointersRef.current.size === 1 && d0) {
+      const dx = e.clientX - d0.x;
+      const dy = e.clientY - d0.y;
+      if (Math.hypot(dx, dy) > 8) d0.moved = true;
+      if (scaleRef.current > 1.02) {
+        setDismissDy(0);
+        const clamped = clampPan(d0.panX + dx, d0.panY + dy, scaleRef.current);
+        setPan(clamped);
+      } else if (dy > 0 && Math.abs(dy) > Math.abs(dx)) {
+        setDismissDy(Math.min(220, dy));
+      }
+    }
+  };
+
+  const handleImagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const wasSingle = pointersRef.current.size === 1;
+    const d0 = dragStartRef.current;
+    pointersRef.current.delete(e.pointerId);
+
+    if (pointersRef.current.size === 1) {
+      // Transition cleanly from 2-finger pinch back to 1-finger pan without jumping!
+      const [rem] = Array.from(pointersRef.current.values());
+      pinchStartRef.current = null;
+      dragStartRef.current = {
+        x: rem.x,
+        y: rem.y,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+        moved: true,
+      };
+      return;
+    }
+
+    if (pointersRef.current.size === 0) {
+      setIsInteracting(false);
+      pinchStartRef.current = null;
+      dragStartRef.current = null;
+
+      if (wasSingle && dismissDyRef.current > 110) {
+        onClose();
+        return;
+      }
+      setDismissDy(0);
+
+      // Snap cleanly back if slightly below 1.05x
+      if (scaleRef.current < 1.05) {
+        applyView(1, 0, 0);
+      }
+
+      // Double-tap zoom centered at tapped spot
+      if (wasSingle && d0 && !d0.moved) {
+        const now = Date.now();
+        const last = lastTapRef.current;
+        if (last && now - last.time < 280 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 28) {
+          lastTapRef.current = null;
+          if (scaleRef.current > 1.15) {
+            applyView(1, 0, 0);
+          } else {
+            const stage = stageRef.current;
+            const rect = stage?.getBoundingClientRect();
+            const cx = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+            const cy = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+            const targetScale = 2.5;
+            applyView(targetScale, (cx - e.clientX) * (targetScale - 1), (cy - e.clientY) * (targetScale - 1));
+          }
+        } else {
+          lastTapRef.current = { time: now, x: e.clientX, y: e.clientY };
+        }
+      }
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (att.kind !== 'image') return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.35 : -0.35;
+    applyView(scaleRef.current + delta, panRef.current.x, panRef.current.y);
+  };
+
   const lineCount = textContent !== null ? textContent.split(/\r?\n/).length : 0;
+  const backdropAlpha =
+    att.kind === 'image' && dismissDy > 0 ? Math.max(0.35, 0.96 - dismissDy / 320) : 0.96;
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex flex-col bg-[#120D0A]/95 text-white animate-fade-in"
+      className="fixed inset-0 z-[100] flex flex-col text-white animate-fade-in"
+      style={{ backgroundColor: `rgba(11, 8, 7, ${backdropAlpha})` }}
       role="dialog"
       aria-modal="true"
       aria-label={`Viewing ${att.fileName}`}
     >
       {/* Top Bar */}
-      <div className="safe-top flex items-center gap-2 border-b border-white/10 bg-black/45 px-3 pb-3 shrink-0">
+      <div className="safe-top relative z-10 flex items-center gap-1.5 border-b border-white/10 bg-black/55 px-3 pb-3 shrink-0 backdrop-blur-sm">
         <button
           type="button"
           onClick={onClose}
@@ -120,23 +325,35 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           <X size={20} strokeWidth={2.4} />
         </button>
 
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[14.5px] font-bold">{att.fileName}</div>
-          <div className="text-[11.5px] text-white/65 tabular-nums">
+        <div className="min-w-0 flex-1 px-1">
+          <div className="truncate text-[14px] font-bold">{att.fileName}</div>
+          <div className="text-[11px] text-white/65 tabular-nums">
             {att.fileSize}
             {att.kind === 'txt' && textContent !== null ? ` · ${lineCount} lines` : ''}
+            {att.kind === 'image' && scale > 1.01 ? ` · ${Math.round(scale * 100)}%` : ''}
           </div>
         </div>
 
         {att.kind === 'image' && (
-          <button
-            type="button"
-            onClick={() => setZoomed((z) => !z)}
-            aria-label={zoomed ? 'Zoom out' : 'Zoom in'}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 pressable"
-          >
-            {zoomed ? <ZoomOut size={18} /> : <ZoomIn size={18} />}
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={scale <= 1.01}
+              onClick={() => applyView(scale - 0.75, pan.x, pan.y)}
+              aria-label="Zoom out"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 disabled:opacity-35 pressable"
+            >
+              <ZoomOut size={17} />
+            </button>
+            <button
+              type="button"
+              onClick={() => applyView(scale > 1.1 ? 1 : 2.5, 0, 0)}
+              aria-label={scale > 1.1 ? 'Reset zoom' : 'Zoom in'}
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 pressable"
+            >
+              <ZoomIn size={17} />
+            </button>
+          </div>
         )}
 
         {att.kind === 'txt' && (
@@ -172,36 +389,47 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           onClick={() => void handleSaveClick()}
           disabled={saving || !att.url}
           aria-label={`Save ${att.fileName} to device`}
-          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 text-[12.5px] font-bold text-white disabled:opacity-50 pressable"
+          className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 text-[12px] font-bold text-white disabled:opacity-50 pressable"
         >
           {saving ? (
-            <Loader2 size={15} className="animate-spin" />
+            <Loader2 size={14} className="animate-spin" />
           ) : savedOk ? (
-            <Check size={15} strokeWidth={2.8} />
+            <Check size={14} strokeWidth={2.8} />
           ) : (
-            <ArrowDown size={15} strokeWidth={2.5} />
+            <ArrowDown size={14} strokeWidth={2.5} />
           )}
           <span>{savedOk ? 'Saved' : 'Save'}</span>
         </button>
       </div>
 
-      {/* Content Area */}
+      {/* Image Viewer: GPU pinch-to-zoom, clamped 1-finger pan, double-tap zoom & swipe down */}
       {att.kind === 'image' && att.url && (
         <div
-          className="flex flex-1 items-center justify-center overflow-auto p-3 safe-bottom"
-          onClick={onClose}
+          ref={stageRef}
+          onPointerDown={handleImagePointerDown}
+          onPointerMove={handleImagePointerMove}
+          onPointerUp={handleImagePointerUp}
+          onPointerCancel={handleImagePointerUp}
+          onWheel={handleWheel}
+          className="relative flex flex-1 items-center justify-center overflow-hidden select-none touch-none safe-bottom"
+          style={{ cursor: scale > 1.02 ? (isInteracting ? 'grabbing' : 'grab') : 'zoom-in' }}
         >
           <img
+            ref={imgRef}
             src={att.url}
             alt={att.fileName}
-            onClick={(e) => {
-              e.stopPropagation();
-              setZoomed((z) => !z);
+            draggable={false}
+            className="max-h-full max-w-full object-contain pointer-events-none select-none will-change-transform"
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y + dismissDy}px, 0) scale(${scale})`,
+              transition: isInteracting ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
             }}
-            className={`rounded-lg object-contain transition-transform duration-200 select-none ${
-              zoomed ? 'max-w-none w-[190%] cursor-zoom-out' : 'max-h-full max-w-full cursor-zoom-in'
-            }`}
           />
+          {scale <= 1.01 && dismissDy === 0 && (
+            <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 rounded-full bg-black/50 px-3 py-1 text-[11px] font-semibold text-white/75 backdrop-blur-xs">
+              Pinch or double-tap to zoom · Drag to pan
+            </div>
+          )}
         </div>
       )}
 
