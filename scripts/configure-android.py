@@ -43,6 +43,7 @@ required_perms = [
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />',
     '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
     '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
+    '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
 ]
 
 missing_perms = [p for p in required_perms if p.strip() not in txt]
@@ -113,6 +114,18 @@ if "com.google.firebase.messaging.default_notification_channel_id" not in txt:
         '        <meta-data\n'
         '            android:name="com.google.firebase.messaging.default_notification_channel_id"\n'
         '            android:value="textify_msg_sv" />\n'
+    )
+if "UpdateFileProvider" not in txt:
+    app_components_block += (
+        '        <provider\n'
+        '            android:name=".UpdateFileProvider"\n'
+        '            android:authorities="${applicationId}.updater"\n'
+        '            android:exported="false"\n'
+        '            android:grantUriPermissions="true">\n'
+        '            <meta-data\n'
+        '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+        '                android:resource="@xml/update_paths" />\n'
+        '        </provider>\n'
     )
 
 if app_components_block:
@@ -303,6 +316,29 @@ for legacy_file in [
         p.unlink()
 
 # 4. Native Android MediaProjection Foreground Service (real screen capture inside APK!)
+update_paths_xml = Path("android/app/src/main/res/xml/update_paths.xml")
+update_paths_xml.parent.mkdir(parents=True, exist_ok=True)
+update_paths_xml.write_text(
+    """<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="updates" path="updates/" />
+</paths>
+"""
+)
+
+update_provider_java = Path("android/app/src/main/java/com/textify/app/UpdateFileProvider.java")
+update_provider_java.parent.mkdir(parents=True, exist_ok=True)
+update_provider_java.write_text(
+    """package com.textify.app;
+
+import androidx.core.content.FileProvider;
+
+/** Dedicated FileProvider authority (${applicationId}.updater) for in-app APK updates. */
+public class UpdateFileProvider extends FileProvider {
+}
+"""
+)
+
 screen_service = Path("android/app/src/main/java/com/textify/app/ScreenShareService.java")
 screen_service.write_text(
     """package com.textify.app;
@@ -1502,6 +1538,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
@@ -1520,9 +1557,16 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
@@ -1566,6 +1610,7 @@ public class TextifyNativePlugin extends Plugin {
     public void load() {
         super.load();
         instance = this;
+        cleanupStaleUpdateApk();
     }
 
     @Override
@@ -2586,6 +2631,275 @@ public class TextifyNativePlugin extends Plugin {
                 call.reject(ex.getMessage() != null ? ex.getMessage() : "Could not save file.");
             }
         }).start();
+    }
+
+    private static final Set<String> ALLOWED_UPDATE_HOSTS = new HashSet<>(Arrays.asList(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ));
+
+    private File getUpdateApkFile() {
+        File dir = new File(getContext().getCacheDir(), "updates");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return new File(dir, "Textify-update.apk");
+    }
+
+    private long getPackageVersionCode(PackageInfo info) {
+        if (info == null) return 0L;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return info.getLongVersionCode();
+        }
+        return info.versionCode;
+    }
+
+    private PackageInfo getArchiveInfoCompat(String apkPath) {
+        PackageManager pm = getContext().getPackageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(0));
+        }
+        return pm.getPackageArchiveInfo(apkPath, 0);
+    }
+
+    private void cleanupStaleUpdateApk() {
+        try {
+            File apk = getUpdateApkFile();
+            if (!apk.exists()) return;
+            PackageInfo installed = getContext().getPackageManager()
+                .getPackageInfo(getContext().getPackageName(), 0);
+            PackageInfo archived = getArchiveInfoCompat(apk.getAbsolutePath());
+            if (archived == null || getPackageVersionCode(archived) <= getPackageVersionCode(installed)) {
+                //noinspection ResultOfMethodCallIgnored
+                apk.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean isAllowedUpdateUrl(String rawUrl) {
+        try {
+            URL u = new URL(rawUrl);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.US);
+            return ALLOWED_UPDATE_HOSTS.contains(host);
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private boolean isApkZipMagic(File file) {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] magic = new byte[4];
+            if (fis.read(magic) != 4) return false;
+            return magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private boolean canRequestInstallsCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return getContext().getPackageManager().canRequestPackageInstalls();
+        }
+        return true;
+    }
+
+    @PluginMethod
+    public void getAppVersionInfo(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            PackageInfo info = getContext().getPackageManager()
+                .getPackageInfo(getContext().getPackageName(), 0);
+            ret.put("versionName", info.versionName != null ? info.versionName : "0.0.0");
+            ret.put("versionCode", getPackageVersionCode(info));
+        } catch (Exception ex) {
+            ret.put("versionName", "");
+            ret.put("versionCode", 0);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void canInstallUpdates(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("allowed", canRequestInstallsCompat());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openInstallPermissionSettings(PluginCall call) {
+        Activity act = getActivity();
+        if (act != null) {
+            act.runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                        intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        getContext().startActivity(intent);
+                    } catch (Exception ignored) {}
+                }
+                call.resolve();
+            });
+        } else {
+            call.resolve();
+        }
+    }
+
+    @PluginMethod
+    public void downloadUpdate(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        long expectedSize = call.getDouble("expectedSize", 0.0).longValue();
+        if (rawUrl == null || !isAllowedUpdateUrl(rawUrl)) {
+            call.reject("Blocked untrusted update URL.");
+            return;
+        }
+        new Thread(() -> {
+            File apkFile = getUpdateApkFile();
+            File partFile = new File(apkFile.getParentFile(), "Textify-update.apk.part");
+            HttpURLConnection conn = null;
+            try {
+                if (partFile.exists()) //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                if (apkFile.exists()) //noinspection ResultOfMethodCallIgnored
+                    apkFile.delete();
+
+                String currentUrl = rawUrl;
+                int responseCode = -1;
+                for (int hops = 0; hops < 6; hops++) {
+                    if (!isAllowedUpdateUrl(currentUrl)) {
+                        call.reject("Blocked untrusted redirect host.");
+                        return;
+                    }
+                    conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("Accept", "application/octet-stream");
+                    responseCode = conn.getResponseCode();
+                    if (responseCode == HttpURLConnection.HTTP_MOVED_TEMP
+                        || responseCode == HttpURLConnection.HTTP_MOVED_PERM
+                        || responseCode == HttpURLConnection.HTTP_SEE_OTHER
+                        || responseCode == 307
+                        || responseCode == 308) {
+                        String next = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (next == null || next.isEmpty()) {
+                            call.reject("Invalid redirect during download.");
+                            return;
+                        }
+                        currentUrl = next;
+                        continue;
+                    }
+                    break;
+                }
+                if (conn == null || responseCode != HttpURLConnection.HTTP_OK) {
+                    call.reject("Download failed (HTTP " + responseCode + ").");
+                    return;
+                }
+                long total = conn.getContentLengthLong();
+                if (total <= 0) total = expectedSize;
+                long received = 0L;
+                long lastEmit = 0L;
+                byte[] buf = new byte[16 * 1024];
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(partFile)) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        fos.write(buf, 0, n);
+                        received += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 120L) {
+                            lastEmit = now;
+                            int pct = total > 0 ? (int) Math.min(99L, (received * 100L) / total) : 0;
+                            JSObject prog = new JSObject();
+                            prog.put("received", received);
+                            prog.put("total", total);
+                            prog.put("percent", pct);
+                            notifyListeners("updateProgress", prog);
+                        }
+                    }
+                    fos.flush();
+                }
+
+                if (received < 1_000_000L || !isApkZipMagic(partFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    call.reject("Downloaded file is not a valid APK.");
+                    return;
+                }
+
+                PackageInfo archived = getArchiveInfoCompat(partFile.getAbsolutePath());
+                if (archived == null || !getContext().getPackageName().equals(archived.packageName)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    call.reject("Update package does not match Textify.");
+                    return;
+                }
+
+                if (!partFile.renameTo(apkFile)) {
+                    call.reject("Could not finalize update file.");
+                    return;
+                }
+
+                JSObject doneProg = new JSObject();
+                doneProg.put("received", received);
+                doneProg.put("total", Math.max(total, received));
+                doneProg.put("percent", 100);
+                notifyListeners("updateProgress", doneProg);
+
+                JSObject ret = new JSObject();
+                ret.put("downloaded", true);
+                ret.put("size", received);
+                ret.put("canInstall", canRequestInstallsCompat());
+                call.resolve(ret);
+            } catch (Exception ex) {
+                if (partFile.exists()) //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                call.reject(ex.getMessage() != null ? ex.getMessage() : "Could not download update.");
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void installDownloadedUpdate(PluginCall call) {
+        JSObject ret = new JSObject();
+        try {
+            File apkFile = getUpdateApkFile();
+            if (!apkFile.exists()) {
+                ret.put("launched", false);
+                ret.put("error", "No downloaded update found. Please download again.");
+                call.resolve(ret);
+                return;
+            }
+            if (!canRequestInstallsCompat()) {
+                ret.put("launched", false);
+                ret.put("needsPermission", true);
+                call.resolve(ret);
+                return;
+            }
+            Context ctx = getContext();
+            Uri apkUri = UpdateFileProvider.getUriForFile(
+                ctx,
+                ctx.getPackageName() + ".updater",
+                apkFile
+            );
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(install);
+            ret.put("launched", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            ret.put("launched", false);
+            ret.put("error", ex.getMessage() != null ? ex.getMessage() : "Could not open installer.");
+            call.resolve(ret);
+        }
     }
 
     @PluginMethod
