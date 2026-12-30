@@ -18,6 +18,11 @@
  *  - FIREBASE_PROJECT_ID     (e.g., textify-9ba00)
  *  - FIREBASE_CLIENT_EMAIL   (from Firebase Service Account JSON)
  *  - FIREBASE_PRIVATE_KEY    (from Firebase Service Account JSON; \n escaped ok)
+ *
+ * Optional encrypted secrets for Admin Panel (ZERO message-reading endpoints!):
+ *  - ADMIN_PASSWORD_HASH     (recommended: "sha256$<salt>$<hex>")
+ *    OR ADMIN_PASSWORD       (encrypted Cloudflare secret; compared via constant-time SHA-256)
+ *  - ADMIN_SESSION_SECRET    (optional HMAC key for 2h admin session tokens)
  */
 
 const JWKS_URL =
@@ -32,6 +37,131 @@ let cachedOAuthToken = '';
 let cachedOAuthExpMs = 0;
 let cachedJwks = null;
 let cachedJwksExpMs = 0;
+const adminFailedAttempts = new Map();
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256Bytes(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return new Uint8Array(buf);
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function verifyAdminPassword(env, suppliedPassword) {
+  const pw = String(suppliedPassword || '');
+  if (!pw) return false;
+
+  const hashCfg = String(env.ADMIN_PASSWORD_HASH || '').trim();
+  if (hashCfg) {
+    // Expected format: sha256$<salt>$<hex>
+    const parts = hashCfg.split('$');
+    if (parts.length !== 3 || parts[0] !== 'sha256' || !parts[1] || !parts[2]) return false;
+    const expectedHex = parts[2].toLowerCase();
+    const actualHex = bytesToHex(await sha256Bytes(`${parts[1]}:${pw}`));
+    return timingSafeEqualBytes(
+      new TextEncoder().encode(actualHex),
+      new TextEncoder().encode(expectedHex)
+    );
+  }
+
+  const plainSecret = String(env.ADMIN_PASSWORD || '');
+  if (plainSecret) {
+    const [a, b] = await Promise.all([sha256Bytes(pw), sha256Bytes(plainSecret)]);
+    return timingSafeEqualBytes(a, b);
+  }
+
+  return false;
+}
+
+function isAdminConfigured(env) {
+  return Boolean(
+    String(env.ADMIN_PASSWORD_HASH || '').trim() || String(env.ADMIN_PASSWORD || '')
+  );
+}
+
+async function getAdminSigningKey(env) {
+  const raw =
+    String(env.ADMIN_SESSION_SECRET || '') ||
+    `${env.FIREBASE_PRIVATE_KEY || ''}|${env.ADMIN_PASSWORD_HASH || env.ADMIN_PASSWORD || ''}|textify-admin-v1`;
+  const digest = await sha256Bytes(raw);
+  return crypto.subtle.importKey(
+    'raw',
+    digest,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+async function issueAdminToken(env) {
+  const expiresAt = Date.now() + 2 * 60 * 60 * 1000;
+  const payloadB64 = base64UrlEncode(JSON.stringify({ role: 'admin', exp: expiresAt }));
+  const key = await getAdminSigningKey(env);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payloadB64));
+  return { token: `${payloadB64}.${base64UrlEncode(sig)}`, expiresAt };
+}
+
+async function verifyAdminToken(authHeader, env) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    throw new Error('Missing admin session token');
+  }
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 2) throw new Error('Malformed admin token');
+  const key = await getAdminSigningKey(env);
+  const sigBytes = base64UrlDecode(parts[1]);
+  const valid = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes,
+    new TextEncoder().encode(parts[0])
+  );
+  if (!valid) throw new Error('Invalid admin session token');
+  const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+  if (payload.role !== 'admin' || typeof payload.exp !== 'number' || payload.exp <= Date.now()) {
+    throw new Error('Admin session expired');
+  }
+}
+
+async function fsPatchDoc(projectId, accessToken, docPath, fields, maskPaths) {
+  const mask = maskPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+  const res = await fetch(`${fsBase(projectId)}/${docPath}?${mask}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ fields }),
+  });
+  return res.ok;
+}
+
+async function deleteFirebaseAuthUser(projectId, accessToken, uid) {
+  const res = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/accounts:delete`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ localId: uid }),
+    }
+  );
+  if (res.ok) return true;
+  const body = await res.json().catch(() => ({}));
+  const msg = String(body?.error?.message || '');
+  // Treat already-absent Auth user as cleanly deleted
+  return msg.includes('USER_NOT_FOUND');
+}
 
 function jsonRes(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -143,7 +273,7 @@ async function getGoogleAccessToken(env) {
       iat,
       exp: iat + 3600,
       scope:
-        'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
+        'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit',
     })
   );
   const unsigned = `${header}.${payload}`;
@@ -289,12 +419,192 @@ export default {
       return jsonRes({
         ok: true,
         service: 'textify-fcm-relay',
-        version: '1.1.1',
+        version: '1.1.6',
         project: env.FIREBASE_PROJECT_ID || '',
         configured: Boolean(
           env.FIREBASE_PROJECT_ID && env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY
         ),
+        adminConfigured: isAdminConfigured(env),
       });
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin Panel endpoints — STRICTLY users management ONLY (ZERO message access!)
+    // -----------------------------------------------------------------------
+    if (url.pathname === '/admin/login' && request.method === 'POST') {
+      if (!isAdminConfigured(env)) {
+        return jsonRes(
+          { error: 'Admin password secret is not configured yet in Cloudflare Worker.' },
+          503
+        );
+      }
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const now = Date.now();
+      const rec = adminFailedAttempts.get(ip) || { count: 0, lockedUntil: 0 };
+      if (rec.lockedUntil > now) {
+        return jsonRes({ error: 'Too many failed attempts. Wait 5 minutes and try again.' }, 429);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonRes({ error: 'Invalid JSON body' }, 400);
+      }
+      const uname = String(body?.username || '').trim().toLowerCase();
+      const pw = String(body?.password || '');
+      const ok = uname === 'admin' && (await verifyAdminPassword(env, pw));
+      if (!ok) {
+        rec.count += 1;
+        if (rec.count >= 5) {
+          rec.lockedUntil = now + 5 * 60 * 1000;
+          rec.count = 0;
+        }
+        adminFailedAttempts.set(ip, rec);
+        return jsonRes({ error: 'Invalid Admin credentials.' }, 401);
+      }
+      adminFailedAttempts.delete(ip);
+      const session = await issueAdminToken(env);
+      return jsonRes({ ok: true, token: session.token, expiresAt: session.expiresAt });
+    }
+
+    if (url.pathname === '/admin/users' && request.method === 'GET') {
+      if (!isAdminConfigured(env)) {
+        return jsonRes({ error: 'Admin password secret is not configured.' }, 503);
+      }
+      try {
+        await verifyAdminToken(request.headers.get('Authorization'), env);
+      } catch (err) {
+        return jsonRes({ error: err.message }, 401);
+      }
+      const projectId = env.FIREBASE_PROJECT_ID;
+      if (!projectId || !env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+        return jsonRes({ error: 'Worker Firebase secrets not configured' }, 500);
+      }
+      try {
+        const accessToken = await getGoogleAccessToken(env);
+        const docs = [];
+        let pageToken = '';
+        for (let page = 0; page < 5; page += 1) {
+          const qs = pageToken
+            ? `?pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
+            : '?pageSize=200';
+          const res = await fetch(`${fsBase(projectId)}/users${qs}`, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+          });
+          if (!res.ok) throw new Error(`Firestore list users failed (${res.status})`);
+          const data = await res.json();
+          if (Array.isArray(data.documents)) docs.push(...data.documents);
+          if (!data.nextPageToken) break;
+          pageToken = data.nextPageToken;
+        }
+        // Explicitly return ONLY non-message profile metadata (never chats/messages!)
+        const users = docs
+          .map((d) => {
+            const f = d.fields || {};
+            const uid = String(d.name || '').split('/').pop() || strField(f, 'uid');
+            return {
+              uid,
+              name: strField(f, 'name') || 'Textify User',
+              username: strField(f, 'username') || '',
+              email: strField(f, 'email') || '',
+              deleted: boolField(f, 'deleted', false),
+              online: boolField(f, 'online', false),
+              createdAt: f.createdAt?.timestampValue || '',
+              lastSeen: f.lastSeen?.timestampValue || '',
+            };
+          })
+          .sort((a, b) => Number(a.deleted) - Number(b.deleted) || a.name.localeCompare(b.name));
+        return jsonRes({ ok: true, users });
+      } catch (err) {
+        return jsonRes({ error: err.message || 'Failed to list users' }, 500);
+      }
+    }
+
+    if (url.pathname === '/admin/delete-user' && request.method === 'POST') {
+      if (!isAdminConfigured(env)) {
+        return jsonRes({ error: 'Admin password secret is not configured.' }, 503);
+      }
+      try {
+        await verifyAdminToken(request.headers.get('Authorization'), env);
+      } catch (err) {
+        return jsonRes({ error: err.message }, 401);
+      }
+      const projectId = env.FIREBASE_PROJECT_ID;
+      if (!projectId || !env.FIREBASE_CLIENT_EMAIL || !env.FIREBASE_PRIVATE_KEY) {
+        return jsonRes({ error: 'Worker Firebase secrets not configured' }, 500);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonRes({ error: 'Invalid JSON body' }, 400);
+      }
+      const targetUid = String(body?.uid || '').trim();
+      if (!targetUid || targetUid.includes('/') || targetUid.length > 128) {
+        return jsonRes({ error: 'Valid target uid required' }, 400);
+      }
+      try {
+        const accessToken = await getGoogleAccessToken(env);
+        const userDoc = await fsGetDoc(projectId, accessToken, `users/${encodeURIComponent(targetUid)}`);
+        const oldSlug = userDoc?.fields
+          ? strField(userDoc.fields, 'usernameKey') ||
+            strField(userDoc.fields, 'username').replace(/^@+/, '').toLowerCase()
+          : '';
+
+        // 1) Delete Firebase Auth account (prevents login permanently)
+        const authDeleted = await deleteFirebaseAuthUser(projectId, accessToken, targetUid);
+
+        // 2) Wipe & tombstone Firestore user profile (friends see "Deleted Account")
+        const profileWiped = await fsPatchDoc(
+          projectId,
+          accessToken,
+          `users/${encodeURIComponent(targetUid)}`,
+          {
+            deleted: { booleanValue: true },
+            online: { booleanValue: false },
+            name: { stringValue: 'Deleted Account' },
+            username: { stringValue: '' },
+            usernameKey: { stringValue: '' },
+            email: { stringValue: '' },
+            avatar: { stringValue: '' },
+            bio: { stringValue: '' },
+            blockedIds: { arrayValue: { values: [] } },
+          },
+          ['deleted', 'online', 'name', 'username', 'usernameKey', 'email', 'avatar', 'bio', 'blockedIds']
+        );
+
+        // 3) Release @username reservation if owned by this user
+        let usernameReleased = false;
+        if (oldSlug && !oldSlug.includes('/')) {
+          const unameDoc = await fsGetDoc(projectId, accessToken, `usernames/${encodeURIComponent(oldSlug)}`);
+          if (unameDoc && strField(unameDoc.fields, 'uid') === targetUid && unameDoc.name) {
+            await fsDeleteDoc(projectId, accessToken, unameDoc.name);
+            usernameReleased = true;
+          }
+        }
+
+        // 4) Remove all FCM device tokens so pushes stop immediately
+        const devices = await fsListDocs(
+          projectId,
+          accessToken,
+          `users/${encodeURIComponent(targetUid)}/devices`
+        );
+        for (const dev of devices) {
+          if (dev.name) await fsDeleteDoc(projectId, accessToken, dev.name);
+        }
+
+        // NOTE: Never reads or returns any chats or messages!
+        return jsonRes({
+          ok: true,
+          uid: targetUid,
+          authDeleted,
+          profileWiped,
+          usernameReleased,
+          devicesRemoved: devices.length,
+        });
+      } catch (err) {
+        return jsonRes({ error: err.message || 'Delete user failed' }, 500);
+      }
     }
     if (request.method !== 'POST' || (url.pathname !== '/send' && url.pathname !== '/')) {
       return jsonRes({ error: 'Use POST /send with Firebase Bearer ID token' }, 405);
