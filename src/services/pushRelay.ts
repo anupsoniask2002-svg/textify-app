@@ -53,6 +53,16 @@ function writeQueue(jobs: PushJob[]): void {
   }
 }
 
+export function cancelMessagePush(msgId: string): void {
+  if (!msgId) return;
+  const id = `msg:${msgId}`;
+  const jobs = readQueue();
+  const next = jobs.filter((j) => j.id !== id);
+  if (next.length !== jobs.length) {
+    writeQueue(next);
+  }
+}
+
 export function clearPushQueue(): void {
   if (retryTimer !== null) {
     window.clearTimeout(retryTimer);
