@@ -7,6 +7,8 @@ import {
   CheckSquare,
   Clock,
   Copy,
+  Eye,
+  FileCode2,
   FileText,
   Image as ImageIcon,
   MapPin,
@@ -14,7 +16,9 @@ import {
   MoreVertical,
   Paperclip,
   Phone,
+  Play,
   Plus,
+  Reply,
   SendHorizontal,
   Smile,
   Sticker,
@@ -23,13 +27,15 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import type { CallType, ChatMessage, ChatThread, FontSizeMode } from '../types';
+import type { CallType, ChatMessage, ChatThread, FontSizeMode, MessageAttachment, ReplyMeta } from '../types';
 import { getStickerById } from '../data/stickers';
 import { Avatar } from '../components/Avatar';
 import { EmojiStickerPicker } from '../components/EmojiStickerPicker';
+import { MediaViewerModal, type MediaViewerTarget } from '../components/MediaViewerModal';
 import { VoiceMessagePlayer } from '../components/VoiceMessagePlayer';
 import { ChatWallpaperWaves } from '../components/TextifyLogo';
-import { dataUrlToBlob, triggerHaptic } from '../services/imageUtils';
+import { triggerHaptic } from '../services/imageUtils';
+import { saveFileToDevice } from '../services/notifications';
 import { formatDateDivider, formatDuration } from '../services/storage';
 
 interface ChatScreenProps {
@@ -39,9 +45,9 @@ interface ChatScreenProps {
   fontSize: FontSizeMode;
   readReceipts: boolean;
   onBack: () => void;
-  onSendMessage: (chatId: string, text: string) => void | Promise<void>;
-  onSendSticker: (chatId: string, stickerId: string, label: string) => void | Promise<void>;
-  onSendFile: (chatId: string, file: File, duration?: string) => void | Promise<void>;
+  onSendMessage: (chatId: string, text: string, replyTo?: ReplyMeta) => void | Promise<void>;
+  onSendSticker: (chatId: string, stickerId: string, label: string, replyTo?: ReplyMeta) => void | Promise<void>;
+  onSendFile: (chatId: string, file: File, duration?: string, replyTo?: ReplyMeta) => void | Promise<void>;
   onDeleteMessage: (chatId: string, messageId: string) => void | Promise<void>;
   onDeleteMessageForMe: (chatId: string, messageId: string) => void | Promise<void>;
   onDeleteMessages?: (chatId: string, messageIds: string[]) => void | Promise<void>;
@@ -93,6 +99,65 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [viewerTarget, setViewerTarget] = useState<MediaViewerTarget | null>(null);
+  const [replyTarget, setReplyTarget] = useState<ReplyMeta | null>(null);
+  const [swipeState, setSwipeState] = useState<{ msgId: string; dx: number } | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  const buildReplyMeta = (msg: ChatMessage): ReplyMeta => {
+    const isMe = msg.senderId === myUid || msg.senderId === 'me';
+    const senderName = isMe ? 'You' : msg.senderName || chat.name;
+    if (msg.stickerId) {
+      return { id: msg.id, senderId: msg.senderId, senderName, preview: 'Sticker', kind: 'sticker' };
+    }
+    if (msg.attachment) {
+      const k = msg.attachment.kind;
+      const preview =
+        k === 'image'
+          ? `Photo · ${msg.attachment.fileName}`
+          : k === 'video'
+            ? `Video · ${msg.attachment.fileName}`
+            : k === 'audio'
+              ? `Voice note (${msg.attachment.duration || msg.attachment.fileSize})`
+              : k === 'txt'
+                ? `Text file · ${msg.attachment.fileName}`
+                : msg.attachment.fileName;
+      return {
+        id: msg.id,
+        senderId: msg.senderId,
+        senderName,
+        preview,
+        kind: k === 'image' || k === 'video' || k === 'audio' || k === 'txt' ? k : 'file',
+      };
+    }
+    return {
+      id: msg.id,
+      senderId: msg.senderId,
+      senderName,
+      preview: (msg.text || '').replace(/\s+/g, ' ').slice(0, 120),
+      kind: 'text',
+    };
+  };
+
+  const enterReplyMode = (msg: ChatMessage) => {
+    setReplyTarget(buildReplyMeta(msg));
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const jumpToMessage = (msgId: string) => {
+    const el = document.getElementById(`msg-row-${msgId}`);
+    if (!el) {
+      onToast('Original message is no longer on this device');
+      return;
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(msgId);
+    window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
+    }, 1400);
+  };
 
   const toggleSelectedId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -115,6 +180,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const holdTimerRef = useRef<number | null>(null);
   const holdStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const swipeTrackRef = useRef<{
+    msg: ChatMessage;
+    startX: number;
+    startY: number;
+    locked: 'none' | 'h' | 'v';
+    dx: number;
+    triggered: boolean;
+  } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -159,6 +232,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   useEffect(() => {
     if (!onRegisterBackHandler) return;
     return onRegisterBackHandler(() => {
+      if (viewerTarget) {
+        setViewerTarget(null);
+        return true;
+      }
       if (confirmBulkDelete) {
         setConfirmBulkDelete(false);
         return true;
@@ -189,7 +266,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       }
       return false;
     });
-  }, [onRegisterBackHandler, confirmBulkDelete, selectMode, selectedMsg, pickerOpen, attachOpen, menuOpen, confirmClear]);
+  }, [onRegisterBackHandler, viewerTarget, confirmBulkDelete, selectMode, selectedMsg, pickerOpen, attachOpen, menuOpen, confirmClear]);
 
   useEffect(() => {
     if (!recording) {
@@ -236,6 +313,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     holdStartPosRef.current = null;
   };
 
+  const finishSwipe = () => {
+    const tr = swipeTrackRef.current;
+    swipeTrackRef.current = null;
+    if (tr && tr.triggered && tr.dx >= 52) {
+      enterReplyMode(tr.msg);
+    }
+    setSwipeState(null);
+  };
+
   const makeHoldHandlers = (msg: ChatMessage) => ({
     onClick: selectMode
       ? (e: React.MouseEvent) => {
@@ -246,10 +332,22 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     onPointerDown: (e: React.PointerEvent) => {
       if (selectMode) return;
       holdStartPosRef.current = { x: e.clientX, y: e.clientY };
+      swipeTrackRef.current = chat.peerDeleted
+        ? null
+        : {
+            msg,
+            startX: e.clientX,
+            startY: e.clientY,
+            locked: 'none',
+            dx: 0,
+            triggered: false,
+          };
       clearHoldTimer();
       holdStartPosRef.current = { x: e.clientX, y: e.clientY };
       holdTimerRef.current = window.setTimeout(() => {
         holdTimerRef.current = null;
+        swipeTrackRef.current = null;
+        setSwipeState(null);
         triggerHaptic(true, 30);
         setSelectedMsg(msg);
       }, 450);
@@ -257,16 +355,49 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     onPointerMove: (e: React.PointerEvent) => {
       if (selectMode) return;
       const start = holdStartPosRef.current;
-      if (!start) return;
-      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
+      if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
         clearHoldTimer();
       }
+      const tr = swipeTrackRef.current;
+      if (!tr || tr.msg.id !== msg.id) return;
+      const rawDx = e.clientX - tr.startX;
+      const rawDy = e.clientY - tr.startY;
+      if (tr.locked === 'none') {
+        if (Math.hypot(rawDx, rawDy) < 10) return;
+        if (rawDx > 0 && Math.abs(rawDx) > Math.abs(rawDy) * 1.25) {
+          tr.locked = 'h';
+          clearHoldTimer();
+        } else {
+          tr.locked = 'v';
+          return;
+        }
+      }
+      if (tr.locked === 'h') {
+        const clamped = Math.max(0, Math.min(72, rawDx));
+        tr.dx = clamped;
+        if (clamped >= 52 && !tr.triggered) {
+          tr.triggered = true;
+          triggerHaptic(true, 20);
+        } else if (clamped < 48 && tr.triggered) {
+          tr.triggered = false;
+        }
+        setSwipeState({ msgId: msg.id, dx: clamped });
+      }
     },
-    onPointerUp: clearHoldTimer,
-    onPointerCancel: clearHoldTimer,
+    onPointerUp: () => {
+      clearHoldTimer();
+      finishSwipe();
+    },
+    onPointerCancel: () => {
+      clearHoldTimer();
+      swipeTrackRef.current = null;
+      setSwipeState(null);
+    },
     onContextMenu: (e: React.MouseEvent) => {
       e.preventDefault();
       clearHoldTimer();
+      swipeTrackRef.current = null;
+      setSwipeState(null);
       if (selectMode) {
         toggleSelectedId(msg.id);
       } else {
@@ -287,8 +418,10 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     const text = draft.replace(/\s+$/, '');
     if (!text.trim()) return;
     stopTypingNow();
-    void onSendMessage(chat.id, text);
+    const activeReply = replyTarget ?? undefined;
+    void onSendMessage(chat.id, text, activeReply);
     setDraft('');
+    setReplyTarget(null);
     const el = textareaRef.current;
     if (el) {
       el.style.height = '22px';
@@ -298,37 +431,30 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     }
   };
 
-  const handleDownload = (msgId: string, fileName: string, url?: string) => {
-    if (url) {
-      try {
-        let href = url;
-        let revoke = false;
-        if (url.startsWith('data:')) {
-          href = URL.createObjectURL(dataUrlToBlob(url));
-          revoke = true;
-        }
-        const a = document.createElement('a');
-        a.href = href;
-        a.download = fileName;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        if (revoke) window.setTimeout(() => URL.revokeObjectURL(href), 4000);
-        setDownloadedIds((prev) => ({ ...prev, [msgId]: 'done' }));
-        onToast(`Saved ${fileName}`);
-      } catch {
-        onToast(`Could not download ${fileName}`);
-      }
+  const handleSaveAttachment = async (att: MessageAttachment, msgId?: string) => {
+    if (!att.url) {
+      onToast(`No file data available for ${att.fileName}`);
       return;
     }
-    if (downloadedIds[msgId]) return;
-    setDownloadedIds((prev) => ({ ...prev, [msgId]: 'loading' }));
-    window.setTimeout(() => {
-      setDownloadedIds((prev) => ({ ...prev, [msgId]: 'done' }));
-      onToast(`${fileName} saved locally`);
-    }, 650);
+    if (msgId) setDownloadedIds((prev) => ({ ...prev, [msgId]: 'loading' }));
+    const res = await saveFileToDevice(att.fileName, att.mimeType, att.url);
+    if (res.saved) {
+      if (msgId) setDownloadedIds((prev) => ({ ...prev, [msgId]: 'done' }));
+      onToast(`Saved to ${res.location}`);
+    } else {
+      if (msgId) {
+        setDownloadedIds((prev) => {
+          const next = { ...prev };
+          delete next[msgId];
+          return next;
+        });
+      }
+      onToast(res.error || `Could not save ${att.fileName}`);
+    }
+  };
+
+  const handleDownload = (msgId: string, att: MessageAttachment) => {
+    void handleSaveAttachment(att, msgId);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -336,7 +462,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     e.target.value = '';
     if (!file) return;
     setAttachOpen(false);
-    void onSendFile(chat.id, file);
+    const activeReply = replyTarget ?? undefined;
+    setReplyTarget(null);
+    void onSendFile(chat.id, file, undefined, activeReply);
   };
 
   const startVoiceRecording = async () => {
@@ -402,7 +530,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         return;
       }
       const file = new File([blob], `Voice_${Date.now()}.${ext}`, { type: mime });
-      void onSendFile(chat.id, file, formatDuration(secs));
+      const activeReply = replyTarget ?? undefined;
+      setReplyTarget(null);
+      void onSendFile(chat.id, file, formatDuration(secs), activeReply);
     };
     rec.stop();
   };
@@ -734,6 +864,42 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             )
           ) : null;
 
+          const swipeDx = swipeState?.msgId === msg.id ? swipeState.dx : 0;
+          const isHighlighted = highlightedMsgId === msg.id;
+          const swipeIconEl = swipeDx > 6 ? (
+            <div
+              className="pointer-events-none flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-peach)] text-[var(--accent)] shadow-xs transition-transform"
+              style={{
+                opacity: Math.min(1, swipeDx / 44),
+                transform: `scale(${swipeDx >= 52 ? 1.15 : 0.78 + (swipeDx / 52) * 0.28})`,
+                marginRight: isMe ? 8 : 0,
+                marginLeft: isMe ? 0 : 8,
+              }}
+              aria-hidden="true"
+            >
+              <Reply size={16} strokeWidth={2.5} />
+            </div>
+          ) : null;
+          const replyQuoteEl = msg.replyTo ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                jumpToMessage(msg.replyTo!.id);
+              }}
+              className={`mb-1.5 flex w-full min-w-0 flex-col items-start rounded-xl border-l-[3px] border-[var(--accent)] px-2.5 py-1.5 text-left ${
+                isMe ? 'bg-black/[0.06]' : 'bg-[var(--bg-card)]/90'
+              }`}
+            >
+              <span className="max-w-full truncate text-[11px] font-extrabold text-[var(--accent)]">
+                {msg.replyTo.senderName}
+              </span>
+              <span className="max-w-full truncate text-[12px] font-medium text-[var(--ink-secondary)]">
+                {msg.replyTo.preview}
+              </span>
+            </button>
+          ) : null;
+
           if (sticker) {
             return (
               <React.Fragment key={msg.id}>
@@ -745,18 +911,25 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   </div>
                 )}
                 <div
+                  id={`msg-row-${msg.id}`}
                   onClick={selectMode ? () => toggleSelectedId(msg.id) : undefined}
-                  className={`flex items-center ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
+                  className={`relative flex items-center touch-pan-y ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
                     selectMode ? 'cursor-pointer rounded-2xl px-1 py-0.5 ' + (isChecked ? 'bg-[var(--bg-peach)]/55' : '') : ''
-                  }`}
+                  } ${isHighlighted ? 'rounded-2xl bg-[var(--bg-peach)]/75 transition-colors' : ''}`}
                 >
                   {selectMode && <div className="mr-auto">{checkboxEl}</div>}
+                  {!isMe && swipeIconEl}
                   <div
                     {...makeHoldHandlers(msg)}
+                    style={{
+                      transform: swipeDx ? `translateX(${swipeDx}px)` : undefined,
+                      transition: swipeDx ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+                    }}
                     className={`flex flex-col items-end rounded-2xl p-1 select-none ${
                       isSelected ? 'ring-2 ring-[var(--accent)]' : ''
                     }`}
                   >
+                    {replyQuoteEl}
                     <div
                       className="w-[120px] h-[120px] drop-shadow-sm"
                       aria-label={`Sticker: ${sticker.label}`}
@@ -767,6 +940,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       {tickEl}
                     </span>
                   </div>
+                  {isMe && swipeIconEl}
                 </div>
               </React.Fragment>
             );
@@ -782,15 +956,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 </div>
               )}
               <div
+                id={`msg-row-${msg.id}`}
                 onClick={selectMode ? () => toggleSelectedId(msg.id) : undefined}
-                className={`flex items-center ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
+                className={`relative flex items-center touch-pan-y ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
                   selectMode ? 'cursor-pointer rounded-2xl px-1 py-0.5 ' + (isChecked ? 'bg-[var(--bg-peach)]/55' : '') : ''
-                }`}
+                } ${isHighlighted ? 'rounded-2xl bg-[var(--bg-peach)]/75 transition-colors' : ''}`}
               >
                 {selectMode && <div className={isMe ? 'mr-auto' : ''}>{checkboxEl}</div>}
+                {!isMe && swipeIconEl}
                 <div
                   {...makeHoldHandlers(msg)}
-                  className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-all select-none ${
+                  style={{
+                    transform: swipeDx ? `translateX(${swipeDx}px)` : undefined,
+                    transition: swipeDx ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+                  }}
+                  className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-shadow select-none ${
                     isMe
                       ? 'bg-[var(--bg-bubble-out)] rounded-tr-[6px]'
                       : 'bg-[var(--bg-bubble-in)] rounded-tl-[6px]'
@@ -804,14 +984,50 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     </div>
                   )}
 
+                  {replyQuoteEl}
+
                   {msg.attachment ? (
                     <div>
                       {msg.attachment.kind === 'image' && msg.attachment.url && (
-                        <img
-                          src={msg.attachment.url}
-                          alt={msg.attachment.fileName}
-                          className="mb-2 max-h-[220px] w-full rounded-xl object-cover"
-                        />
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setViewerTarget({ attachment: msg.attachment! });
+                          }}
+                          className="relative mb-2 block w-full overflow-hidden rounded-xl focus:outline-none"
+                          aria-label={`View photo ${msg.attachment.fileName}`}
+                        >
+                          <img
+                            src={msg.attachment.url}
+                            alt={msg.attachment.fileName}
+                            className="max-h-[240px] w-full rounded-xl object-cover"
+                          />
+                        </button>
+                      )}
+                      {msg.attachment.kind === 'video' && msg.attachment.url && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setViewerTarget({ attachment: msg.attachment! });
+                          }}
+                          className="relative mb-2 block w-full overflow-hidden rounded-xl bg-black focus:outline-none"
+                          aria-label={`Play video ${msg.attachment.fileName}`}
+                        >
+                          <video
+                            src={msg.attachment.url}
+                            preload="metadata"
+                            muted
+                            playsInline
+                            className="max-h-[220px] w-full rounded-xl object-cover opacity-90"
+                          />
+                          <span className="absolute inset-0 flex items-center justify-center">
+                            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white shadow-lg ring-2 ring-white/50">
+                              <Play size={22} className="ml-0.5" fill="currentColor" />
+                            </span>
+                          </span>
+                        </button>
                       )}
                       {msg.attachment.kind === 'audio' && msg.attachment.url ? (
                         <VoiceMessagePlayer
@@ -821,9 +1037,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                           isMe={isMe}
                         />
                       ) : (
-                        <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-2.5">
                           <div className="flex h-12 w-10 shrink-0 flex-col items-center justify-center rounded-lg bg-[#E95B2A] text-white shadow-xs">
-                            <FileText size={14} strokeWidth={2.2} className="-mb-0.5 opacity-90" />
+                            {msg.attachment.kind === 'txt' ? (
+                              <FileCode2 size={14} strokeWidth={2.2} className="-mb-0.5 opacity-90" />
+                            ) : (
+                              <FileText size={14} strokeWidth={2.2} className="-mb-0.5 opacity-90" />
+                            )}
                             <span className="text-[9px] font-extrabold uppercase tracking-wider">
                               {msg.attachment.kind === 'ppt'
                                 ? 'PPT'
@@ -831,30 +1051,68 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                                   ? 'PDF'
                                   : msg.attachment.kind === 'image'
                                     ? 'IMG'
-                                    : msg.attachment.kind === 'audio'
-                                      ? 'AUD'
-                                      : 'FILE'}
+                                    : msg.attachment.kind === 'video'
+                                      ? 'VID'
+                                      : msg.attachment.kind === 'txt'
+                                        ? 'TXT'
+                                        : msg.attachment.kind === 'audio'
+                                          ? 'AUD'
+                                          : 'FILE'}
                             </span>
                           </div>
 
-                          <div className="min-w-0 flex-1">
+                          <div
+                            onClick={
+                              msg.attachment.url &&
+                              (msg.attachment.kind === 'image' ||
+                                msg.attachment.kind === 'video' ||
+                                msg.attachment.kind === 'txt')
+                                ? (e) => {
+                                    e.stopPropagation();
+                                    setViewerTarget({ attachment: msg.attachment! });
+                                  }
+                                : undefined
+                            }
+                            className={`min-w-0 flex-1 ${
+                              msg.attachment.url &&
+                              (msg.attachment.kind === 'image' ||
+                                msg.attachment.kind === 'video' ||
+                                msg.attachment.kind === 'txt')
+                                ? 'cursor-pointer'
+                                : ''
+                            }`}
+                          >
                             <div className="text-[14px] font-bold text-[var(--ink-primary)] truncate">
                               {msg.attachment.fileName}
                             </div>
                             <div className="text-[12px] font-medium text-[var(--ink-secondary)] mt-0.5 tabular-nums">
                               {msg.attachment.fileSize}
+                              {msg.attachment.kind === 'txt' ? ' · Tap to read' : ''}
                             </div>
                           </div>
+
+                          {msg.attachment.url &&
+                            (msg.attachment.kind === 'image' ||
+                              msg.attachment.kind === 'video' ||
+                              msg.attachment.kind === 'txt') && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setViewerTarget({ attachment: msg.attachment! });
+                                }}
+                                className="w-9 h-9 rounded-full bg-[var(--bg-surface)] text-[var(--ink-brand)] flex items-center justify-center shadow-xs hover:bg-[var(--bg-peach)] pressable shrink-0"
+                                aria-label={`View ${msg.attachment.fileName}`}
+                              >
+                                <Eye size={16} strokeWidth={2.2} />
+                              </button>
+                            )}
 
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleDownload(
-                                msg.id,
-                                msg.attachment!.fileName,
-                                msg.attachment!.url
-                              );
+                              handleDownload(msg.id, msg.attachment!);
                             }}
                             className="w-9 h-9 rounded-full bg-[var(--bg-surface)] text-[var(--ink-primary)] flex items-center justify-center shadow-xs hover:bg-[var(--bg-peach)] pressable shrink-0"
                             aria-label={`Download ${msg.attachment.fileName}`}
@@ -905,6 +1163,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     </div>
                   )}
                 </div>
+                {isMe && swipeIconEl}
               </div>
             </React.Fragment>
           );
@@ -932,11 +1191,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         <EmojiStickerPicker
           onInsertEmoji={(em) => handleDraftChange(draft + em)}
           onSendSticker={(id, label) => {
-            void onSendSticker(chat.id, id, label);
+            const activeReply = replyTarget ?? undefined;
+            setReplyTarget(null);
+            void onSendSticker(chat.id, id, label, activeReply);
             setPickerOpen(false);
           }}
           onSendCustomImage={(file) => {
-            void onSendFile(chat.id, file);
+            const activeReply = replyTarget ?? undefined;
+            setReplyTarget(null);
+            void onSendFile(chat.id, file, undefined, activeReply);
             setPickerOpen(false);
           }}
           onToast={onToast}
@@ -965,7 +1228,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <span className="w-10 h-10 rounded-xl bg-[var(--bg-peach)] text-[var(--ink-brand)] flex items-center justify-center">
               <ImageIcon size={18} />
             </span>
-            <span className="text-[11.5px] font-semibold text-[var(--ink-secondary)]">Photo</span>
+            <span className="text-[11.5px] font-semibold text-[var(--ink-secondary)]">Media</span>
           </button>
 
           <button
@@ -1005,11 +1268,40 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,video/*"
         onChange={handleFileChange}
         className="hidden"
         aria-hidden="true"
       />
+
+      {/* Reply Mode Preview Bar (swipe or hold another message to change, tap X to remove) */}
+      {replyTarget && !chat.peerDeleted && (
+        <div className="relative z-20 flex items-center gap-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3 py-2">
+          <div className="min-w-0 flex-1 rounded-xl border-l-[3px] border-[var(--accent)] bg-[var(--bg-card)] px-3 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-[11.5px] font-extrabold text-[var(--accent)]">
+                Replying to {replyTarget.senderName}
+              </span>
+              <span className="shrink-0 text-[10px] font-semibold text-[var(--ink-muted)]">
+                Swipe another to change
+              </span>
+            </div>
+            <div className="truncate text-[12.5px] font-medium text-[var(--ink-secondary)]">
+              {replyTarget.preview}
+            </div>
+          </div>
+          <button
+            type="button"
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setReplyTarget(null)}
+            aria-label="Remove reply"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-peach)] text-[var(--ink-brand)] pressable"
+          >
+            <X size={16} strokeWidth={2.5} />
+          </button>
+        </div>
+      )}
 
       {/* Bottom Composer Bar (or Deleted Account Notice) */}
       {chat.peerDeleted ? (
@@ -1193,6 +1485,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     : `Attachment: ${selectedMsg.attachment?.fileName || 'File'}`}
             </div>
 
+            {!chat.peerDeleted && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedMsg;
+                  setSelectedMsg(null);
+                  enterReplyMode(target);
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[14.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+              >
+                <Reply size={18} className="text-[var(--ink-brand)]" />
+                <span>{replyTarget ? 'Change reply to this message' : 'Reply'}</span>
+              </button>
+            )}
+
             {selectedMsg.text && (
               <button
                 type="button"
@@ -1337,6 +1644,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </div>
         </div>
       )}
+      {/* Full-screen In-App Photo / Video / Text File Viewer */}
+      <MediaViewerModal
+        target={viewerTarget}
+        onClose={() => setViewerTarget(null)}
+        onSave={(att) => handleSaveAttachment(att)}
+        onToast={onToast}
+      />
     </div>
   );
 };
