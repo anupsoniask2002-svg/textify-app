@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  CheckSquare,
   Clock,
   Copy,
   FileText,
@@ -43,6 +44,8 @@ interface ChatScreenProps {
   onSendFile: (chatId: string, file: File, duration?: string) => void | Promise<void>;
   onDeleteMessage: (chatId: string, messageId: string) => void | Promise<void>;
   onDeleteMessageForMe: (chatId: string, messageId: string) => void | Promise<void>;
+  onDeleteMessages?: (chatId: string, messageIds: string[]) => void | Promise<void>;
+  onDeleteMessagesForMe?: (chatId: string, messageIds: string[]) => void | Promise<void>;
   onClearChat: (chatId: string) => void | Promise<void>;
   onStartCall: (type: CallType) => void;
   onViewCallInfo: () => void;
@@ -66,6 +69,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSendFile,
   onDeleteMessage,
   onDeleteMessageForMe,
+  onDeleteMessages,
+  onDeleteMessagesForMe,
   onClearChat,
   onStartCall,
   onViewCallInfo,
@@ -84,7 +89,25 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [recordSec, setRecordSec] = useState(0);
   const [downloadedIds, setDownloadedIds] = useState<Record<string, 'loading' | 'done'>>({});
   const [selectedMsg, setSelectedMsg] = useState<ChatMessage | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  const toggleSelectedId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedIds([]);
+    setConfirmBulkDelete(false);
+  };
+
+  const selectedMessagesList = chat.messages.filter((m) => selectedIds.includes(m.id));
+  const allSelectedAreMine =
+    selectedMessagesList.length > 0 &&
+    selectedMessagesList.every((m) => m.senderId === myUid || m.senderId === 'me');
 
   const endRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -136,6 +159,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   useEffect(() => {
     if (!onRegisterBackHandler) return;
     return onRegisterBackHandler(() => {
+      if (confirmBulkDelete) {
+        setConfirmBulkDelete(false);
+        return true;
+      }
+      if (selectMode) {
+        exitSelectMode();
+        return true;
+      }
       if (selectedMsg) {
         setSelectedMsg(null);
         return true;
@@ -158,7 +189,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       }
       return false;
     });
-  }, [onRegisterBackHandler, selectedMsg, pickerOpen, attachOpen, menuOpen, confirmClear]);
+  }, [onRegisterBackHandler, confirmBulkDelete, selectMode, selectedMsg, pickerOpen, attachOpen, menuOpen, confirmClear]);
 
   useEffect(() => {
     if (!recording) {
@@ -206,7 +237,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   };
 
   const makeHoldHandlers = (msg: ChatMessage) => ({
+    onClick: selectMode
+      ? (e: React.MouseEvent) => {
+          e.stopPropagation();
+          toggleSelectedId(msg.id);
+        }
+      : undefined,
     onPointerDown: (e: React.PointerEvent) => {
+      if (selectMode) return;
       holdStartPosRef.current = { x: e.clientX, y: e.clientY };
       clearHoldTimer();
       holdStartPosRef.current = { x: e.clientX, y: e.clientY };
@@ -217,6 +255,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       }, 450);
     },
     onPointerMove: (e: React.PointerEvent) => {
+      if (selectMode) return;
       const start = holdStartPosRef.current;
       if (!start) return;
       if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) {
@@ -228,7 +267,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     onContextMenu: (e: React.MouseEvent) => {
       e.preventDefault();
       clearHoldTimer();
-      setSelectedMsg(msg);
+      if (selectMode) {
+        toggleSelectedId(msg.id);
+      } else {
+        setSelectedMsg(msg);
+      }
     },
   });
 
@@ -246,8 +289,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     stopTypingNow();
     void onSendMessage(chat.id, text);
     setDraft('');
-    setPickerOpen(false);
-    if (textareaRef.current) textareaRef.current.style.height = '22px';
+    const el = textareaRef.current;
+    if (el) {
+      el.style.height = '22px';
+      // Keep Android/iOS keyboard open after sending just like WhatsApp
+      el.focus({ preventScroll: true });
+      window.requestAnimationFrame(() => el.focus({ preventScroll: true }));
+    }
   };
 
   const handleDownload = (msgId: string, fileName: string, url?: string) => {
@@ -381,7 +429,53 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     <div className="chat-enter relative flex w-full max-w-full min-w-0 flex-1 flex-col bg-[var(--bg-app)] overflow-hidden">
       {wallpaperEnabled && <ChatWallpaperWaves />}
 
-      {/* Chat Header (backdrop blur on inner layer so no fixed/absolute popover is clipped) */}
+      {/* Chat Header (or Multi-Select Action Bar) */}
+      {selectMode ? (
+        <header
+          className={`relative z-20 ${
+            hasMiniCallBar ? 'pt-2.5' : 'safe-top'
+          } flex items-center gap-2 px-3 pb-2.5 border-b border-[var(--border-subtle)]/70 shrink-0`}
+        >
+          <div
+            className="pointer-events-none absolute inset-0 bg-[var(--bg-peach)]/95 backdrop-blur-sm -z-10"
+            aria-hidden="true"
+          />
+          <button
+            type="button"
+            onClick={exitSelectMode}
+            className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--ink-brand)] hover:bg-[var(--bg-peach-strong)] pressable shrink-0"
+            aria-label="Cancel selection"
+          >
+            <X size={21} strokeWidth={2.4} />
+          </button>
+          <div className="min-w-0 flex-1 text-[16.5px] font-extrabold text-[var(--ink-brand)] tabular-nums">
+            {selectedIds.length} selected
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (selectedIds.length === chat.messages.length) {
+                setSelectedIds([]);
+              } else {
+                setSelectedIds(chat.messages.map((m) => m.id));
+              }
+            }}
+            className="rounded-full bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-bold text-[var(--ink-brand)] pressable shrink-0"
+          >
+            {selectedIds.length === chat.messages.length ? 'None' : 'All'}
+          </button>
+          <button
+            type="button"
+            disabled={selectedIds.length === 0}
+            onClick={() => setConfirmBulkDelete(true)}
+            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--danger)] px-3.5 text-[13px] font-bold text-white disabled:opacity-40 pressable shrink-0"
+            aria-label="Delete selected messages"
+          >
+            <Trash2 size={16} />
+            <span>Delete</span>
+          </button>
+        </header>
+      ) : (
       <header
         className={`relative z-20 ${
           hasMiniCallBar ? 'pt-2.5' : 'safe-top'
@@ -493,6 +587,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </button>
         </div>
       </header>
+      )}
 
       {/* Root-level click-outside backdrop & dropdown menu (never clipped by header) */}
       {menuOpen && (
@@ -561,7 +656,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           />
           <div className="relative z-[26] flex items-center justify-between gap-2 px-4 py-2.5 bg-[var(--bg-danger-soft)] border-b border-[var(--border-subtle)]">
           <span className="text-[12.5px] font-bold text-[var(--danger)]">
-            Clear all messages in this chat?
+            Clear all messages for you? (Friend keeps their copy)
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -603,7 +698,25 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
         {chat.messages.map((msg, idx) => {
           const isMe = msg.senderId === myUid || msg.senderId === 'me';
-          const isSelected = selectedMsg?.id === msg.id;
+          const isChecked = selectedIds.includes(msg.id);
+          const isSelected = selectedMsg?.id === msg.id || (selectMode && isChecked);
+          const checkboxEl = selectMode ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleSelectedId(msg.id);
+              }}
+              aria-label={isChecked ? 'Deselect message' : 'Select message'}
+              className={`mr-2 mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors ${
+                isChecked
+                  ? 'bg-[var(--accent)] text-white shadow-xs'
+                  : 'border-2 border-[var(--border-input)] bg-[var(--bg-surface)]'
+              }`}
+            >
+              {isChecked && <Check size={14} strokeWidth={3} />}
+            </button>
+          ) : null;
           const dlState = downloadedIds[msg.id];
           const sticker = msg.stickerId ? getStickerById(msg.stickerId) : undefined;
           const dayLabel = formatDateDivider(msg.createdAt);
@@ -631,7 +744,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     </span>
                   </div>
                 )}
-                <div className={`flex ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'}`}>
+                <div
+                  onClick={selectMode ? () => toggleSelectedId(msg.id) : undefined}
+                  className={`flex items-center ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
+                    selectMode ? 'cursor-pointer rounded-2xl px-1 py-0.5 ' + (isChecked ? 'bg-[var(--bg-peach)]/55' : '') : ''
+                  }`}
+                >
+                  {selectMode && <div className="mr-auto">{checkboxEl}</div>}
                   <div
                     {...makeHoldHandlers(msg)}
                     className={`flex flex-col items-end rounded-2xl p-1 select-none ${
@@ -662,7 +781,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   </span>
                 </div>
               )}
-              <div className={`flex ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'}`}>
+              <div
+                onClick={selectMode ? () => toggleSelectedId(msg.id) : undefined}
+                className={`flex items-center ${isMe ? 'justify-end msg-out' : 'justify-start msg-in'} ${
+                  selectMode ? 'cursor-pointer rounded-2xl px-1 py-0.5 ' + (isChecked ? 'bg-[var(--bg-peach)]/55' : '') : ''
+                }`}
+              >
+                {selectMode && <div className={isMe ? 'mr-auto' : ''}>{checkboxEl}</div>}
                 <div
                   {...makeHoldHandlers(msg)}
                   className={`max-w-[84%] rounded-[20px] shadow-[var(--shadow-bubble)] transition-all select-none ${
@@ -910,81 +1035,108 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           {attachOpen ? <X size={20} strokeWidth={2.4} /> : <Plus size={22} strokeWidth={2.4} />}
         </button>
 
-        {recording ? (
-          <div className="flex h-10 sm:h-11 min-w-0 flex-1 overflow-hidden items-center gap-2 rounded-full bg-[var(--bg-surface)] px-3 ring-1 ring-[var(--accent)] shadow-[var(--shadow-soft)]">
-            <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-[var(--call-end)] animate-pulse" />
-            <span className="text-[13px] sm:text-[14px] shrink-0 font-semibold text-[var(--ink-primary)] tabular-nums">
-              0:{String(recordSec).padStart(2, '0')}
-            </span>
-            <div className="flex min-w-0 items-center gap-1 flex-1 justify-center overflow-hidden">
-              {[0, 0.15, 0.3, 0.1, 0.25, 0.4, 0.2].map((d, i) => (
-                <span
-                  key={i}
-                  className="voice-bar w-[3px] h-4 rounded-full bg-[var(--accent)] shrink-0"
-                  style={{ animationDelay: `${d}s` }}
-                />
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={cancelVoiceRecording}
-              className="text-[12px] shrink-0 font-semibold text-[var(--danger)]"
-            >
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <div className="flex min-h-[42px] sm:min-h-[44px] min-w-0 flex-1 overflow-hidden items-end gap-1 rounded-[24px] bg-[var(--bg-surface)] pl-3.5 pr-1.5 py-[5px] sm:py-1.5 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)] shadow-[var(--shadow-soft)]">
-            <div className="flex min-h-[32px] min-w-0 flex-1 items-center">
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                cols={1}
-                enterKeyHint="enter"
-                value={draft}
-                onChange={(e) => handleDraftChange(e.target.value)}
-                onKeyDown={(e) => {
-                  // Plain Enter inserts a new line; Ctrl/Cmd+Enter sends (desktop convenience)
-                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    handleSubmit();
-                  }
-                }}
-                onFocus={() => {
-                  setPickerOpen(false);
-                  setAttachOpen(false);
-                }}
-                onBlur={stopTypingNow}
-                placeholder="Message…"
-                className="block w-full min-w-0 resize-none bg-transparent text-[15px] leading-[22px] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-0 m-0"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setPickerOpen((v) => !v);
+        {/* Always keep textarea mounted so Android/iOS keyboard NEVER collapses on Send or Voice Note! */}
+        <div
+          className={`relative flex min-h-[42px] sm:min-h-[44px] min-w-0 flex-1 overflow-hidden items-end gap-1 rounded-[24px] bg-[var(--bg-surface)] pl-3.5 pr-1.5 py-[5px] sm:py-1.5 ring-1 shadow-[var(--shadow-soft)] ${
+            recording ? 'ring-[var(--accent)]' : 'ring-[var(--border-input)] focus-within:ring-[var(--accent)]'
+          }`}
+        >
+          <div
+            className={`flex min-h-[32px] min-w-0 flex-1 items-center ${
+              recording ? 'opacity-0 pointer-events-none' : ''
+            }`}
+          >
+            <textarea
+              ref={textareaRef}
+              name="message"
+              rows={1}
+              inputMode="text"
+              enterKeyHint="enter"
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              autoComplete="on"
+              spellCheck={true}
+              value={draft}
+              onChange={(e) => handleDraftChange(e.target.value)}
+              onKeyDown={(e) => {
+                // Plain Enter inserts a new line; Ctrl/Cmd+Enter sends (desktop convenience)
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSubmit();
+                }
+              }}
+              onFocus={() => {
+                setPickerOpen(false);
                 setAttachOpen(false);
               }}
-              className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
-              aria-label="Open emojis, stickers and packs"
-            >
-              <Smile size={20} strokeWidth={1.9} />
-            </button>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
-              aria-label="Attach a file"
-            >
-              <Paperclip size={19} strokeWidth={1.9} />
-            </button>
+              onBlur={stopTypingNow}
+              placeholder="Message…"
+              className="block w-full min-w-0 resize-none bg-transparent text-[15px] leading-[22px] max-h-[116px] overflow-y-auto text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none py-0 m-0"
+            />
           </div>
-        )}
+
+          {!recording && (
+            <>
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setPickerOpen((v) => !v);
+                  setAttachOpen(false);
+                }}
+                className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+                aria-label="Open emojis, stickers and packs"
+              >
+                <Smile size={20} strokeWidth={1.9} />
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => fileInputRef.current?.click()}
+                className="w-8 h-8 self-end rounded-full flex items-center justify-center text-[var(--ink-secondary)] hover:text-[var(--ink-brand)] hover:bg-[var(--bg-peach)] shrink-0 pressable"
+                aria-label="Attach a file"
+              >
+                <Paperclip size={19} strokeWidth={1.9} />
+              </button>
+            </>
+          )}
+
+          {recording && (
+            <div className="absolute inset-0 flex items-center gap-2 bg-[var(--bg-surface)] px-3.5 rounded-[24px]">
+              <span className="w-2.5 h-2.5 shrink-0 rounded-full bg-[var(--call-end)] animate-pulse" />
+              <span className="text-[13px] sm:text-[14px] shrink-0 font-semibold text-[var(--ink-primary)] tabular-nums">
+                0:{String(recordSec).padStart(2, '0')}
+              </span>
+              <div className="flex min-w-0 items-center gap-1 flex-1 justify-center overflow-hidden">
+                {[0, 0.15, 0.3, 0.1, 0.25, 0.4, 0.2].map((d, i) => (
+                  <span
+                    key={i}
+                    className="voice-bar w-[3px] h-4 rounded-full bg-[var(--accent)] shrink-0"
+                    style={{ animationDelay: `${d}s` }}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={cancelVoiceRecording}
+                className="text-[12.5px] shrink-0 font-bold text-[var(--danger)] px-1"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
 
         {draft.trim() ? (
           <button
             key="send"
             type="submit"
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
             className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send message"
           >
@@ -994,6 +1146,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             key="rec-send"
             type="button"
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={stopAndSendVoice}
             className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Send voice note"
@@ -1004,6 +1158,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <button
             key="mic"
             type="button"
+            onPointerDown={(e) => e.preventDefault()}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => void startVoiceRecording()}
             className="badge-pop h-10 w-10 sm:h-11 sm:w-11 rounded-full bg-[var(--accent)] text-white flex items-center justify-center shrink-0 shadow-[var(--shadow-fab)] hover:bg-[var(--accent-hover)] pressable"
             aria-label="Record voice message"
@@ -1055,6 +1211,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             <button
               type="button"
               onClick={() => {
+                const startId = selectedMsg.id;
+                setSelectedMsg(null);
+                setSelectMode(true);
+                setSelectedIds([startId]);
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-card)] px-4 py-3 text-[14.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-peach)] pressable"
+            >
+              <CheckSquare size={18} className="text-[var(--ink-brand)]" />
+              <span>Select multiple messages</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
                 void onDeleteMessageForMe(chat.id, selectedMsg.id);
                 setSelectedMsg(null);
               }}
@@ -1099,6 +1269,74 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         </div>
         );
       })()}
+
+      {/* Bulk Multi-Select Delete Confirmation Sheet */}
+      {confirmBulkDelete && selectedIds.length > 0 && (
+        <div
+          className="sheet-backdrop absolute inset-0 z-50 flex items-end justify-center bg-black/35 backdrop-blur-[2px]"
+          onClick={() => setConfirmBulkDelete(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="sheet-up w-full rounded-t-[28px] bg-[var(--bg-app)] p-5 shadow-2xl safe-bottom space-y-2.5"
+          >
+            <h3 className="text-[18px] font-extrabold text-[var(--ink-brand)] text-center">
+              Delete {selectedIds.length} message{selectedIds.length === 1 ? '' : 's'}?
+            </h3>
+            <button
+              type="button"
+              onClick={() => {
+                const ids = [...selectedIds];
+                exitSelectMode();
+                if (onDeleteMessagesForMe) {
+                  void onDeleteMessagesForMe(chat.id, ids);
+                } else {
+                  ids.forEach((id) => void onDeleteMessageForMe(chat.id, id));
+                }
+              }}
+              className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-peach)] px-4 py-3 text-left text-[14.5px] font-bold text-[var(--ink-brand)] pressable"
+            >
+              <Trash2 size={18} />
+              <div className="min-w-0">
+                <div>Delete for me</div>
+                <div className="text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                  Removes selected messages only on your account
+                </div>
+              </div>
+            </button>
+            {allSelectedAreMine && (
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = [...selectedIds];
+                  exitSelectMode();
+                  if (onDeleteMessages) {
+                    void onDeleteMessages(chat.id, ids);
+                  } else {
+                    ids.forEach((id) => void onDeleteMessage(chat.id, id));
+                  }
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-[var(--bg-danger-soft)] px-4 py-3 text-left text-[14.5px] font-bold text-[var(--danger)] pressable"
+              >
+                <Trash2 size={18} />
+                <div className="min-w-0">
+                  <div>Delete for everyone</div>
+                  <div className="text-[11.5px] font-medium opacity-80">
+                    Removes your selected messages for both sides
+                  </div>
+                </div>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setConfirmBulkDelete(false)}
+              className="w-full rounded-2xl bg-[var(--bg-surface)] py-3 text-[14px] font-bold text-[var(--ink-secondary)] ring-1 ring-[var(--border-subtle)] pressable"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
