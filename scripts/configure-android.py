@@ -602,84 +602,11 @@ public class DeliveredReceiptWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
-        Data input = getInputData();
-        String chatId = input.getString(KEY_CHAT_ID);
-        String msgId = input.getString(KEY_MSG_ID);
-        if (chatId == null || chatId.isEmpty() || msgId == null || msgId.isEmpty()) {
-            return Result.success();
-        }
-
-        SharedPreferences prefs = getApplicationContext()
-            .getSharedPreferences(TextifyNativePlugin.PREFS, Context.MODE_PRIVATE);
-        String myUid = prefs.getString("uid", "");
-        String refreshToken = prefs.getString("refreshToken", "");
-        String apiKey = prefs.getString("apiKey", "");
-        String projectId = prefs.getString("projectId", "");
-        if (myUid.isEmpty() || refreshToken.isEmpty() || apiKey.isEmpty() || projectId.isEmpty()) {
-            return Result.success();
-        }
-
-        String idToken = ensureFreshToken(prefs, apiKey, refreshToken, false);
-        if (idToken == null || idToken.isEmpty()) {
-            return Result.retry();
-        }
-
-        try {
-            String base = "https://firestore.googleapis.com/v1/projects/" + projectId
-                + "/databases/(default)/documents/chats/" + URLEncoder.encode(chatId, "UTF-8");
-
-            // Step 1: Mark the specific message document as "delivered" (if sent by peer and still "sent")
-            String msgUrl = base + "/messages/" + URLEncoder.encode(msgId, "UTF-8");
-            RestResponse msgGet = httpGet(msgUrl, idToken);
-            if (msgGet.code == 401) {
-                idToken = ensureFreshToken(prefs, apiKey, refreshToken, true);
-                if (idToken == null || idToken.isEmpty()) return Result.retry();
-                msgGet = httpGet(msgUrl, idToken);
-            }
-            if (msgGet.code == 404 || msgGet.code == 403) {
-                return Result.success();
-            }
-            if (msgGet.code >= 500 || msgGet.code <= 0) {
-                return Result.retry();
-            }
-            if (msgGet.code == 200) {
-                JSONObject fields = new JSONObject(msgGet.body).optJSONObject("fields");
-                if (fields != null) {
-                    String senderId = readString(fields, "senderId");
-                    String status = readString(fields, "status");
-                    if (!myUid.equals(senderId) && "sent".equals(status)) {
-                        JSONObject payload = new JSONObject().put("fields", new JSONObject()
-                            .put("status", new JSONObject().put("stringValue", "delivered")));
-                        int patchCode = httpPatch(msgUrl + "?updateMask.fieldPaths=status", idToken, payload);
-                        if (patchCode >= 500 || patchCode <= 0) return Result.retry();
-                    }
-                }
-            }
-
-            // Step 2: Update chat preview lastMessageStatus ONLY if still "sent" and matching this msgId
-            RestResponse chatGet = httpGet(base, idToken);
-            if (chatGet.code >= 500 || chatGet.code <= 0) {
-                return Result.retry();
-            }
-            if (chatGet.code == 200) {
-                JSONObject fields = new JSONObject(chatGet.body).optJSONObject("fields");
-                if (fields != null) {
-                    String lastSender = readString(fields, "lastMessageSenderId");
-                    String lastStatus = readString(fields, "lastMessageStatus");
-                    String lastId = readString(fields, "lastMessageId");
-                    boolean matches = lastId.isEmpty() || lastId.equals(msgId);
-                    if (matches && !myUid.equals(lastSender) && "sent".equals(lastStatus)) {
-                        JSONObject payload = new JSONObject().put("fields", new JSONObject()
-                            .put("lastMessageStatus", new JSONObject().put("stringValue", "delivered")));
-                        int patchCode = httpPatch(base + "?updateMask.fieldPaths=lastMessageStatus", idToken, payload);
-                        if (patchCode >= 500 || patchCode <= 0) return Result.retry();
-                    }
-                }
-            }
-            return Result.success();
-        } catch (Exception ignored) {
-            return Result.retry();
-        }
+        // v1.1.5: Push notifications alone are NEVER treated as successful delivery
+        // acknowledgements. Real delivery acks are emitted strictly AFTER the message
+        // is durably committed to IndexedDB inside the app. Disarm any legacy queued jobs.
+        // (Static REST helpers below remain for TextifyMessagingService.onNewToken and IncomingCallActivity.)
+        return Result.success();
     }
 
     static String ensureFreshToken(SharedPreferences prefs, String apiKey, String refreshToken, boolean force) {
@@ -938,10 +865,9 @@ public class TextifyMessagingService extends FirebaseMessagingService {
             return;
         }
 
-        // Message push: ALWAYS enqueue WorkManager delivered receipt (works while closed & in Doze!)
-        if (!chatId.isEmpty() && !msgId.isEmpty()) {
-            enqueueDeliveredReceipt(chatId, msgId);
-        }
+        // v1.1.5: Do NOT mark messages delivered from an FCM push notification alone!
+        // Messages remain preserved in Firebase until the app durably commits them to
+        // local IndexedDB and sends a verified delivery acknowledgement.
 
         // Suppress OS alert ONLY when user is actively viewing this exact conversation in foreground
         if (MainActivity.isForeground && !chatId.isEmpty() && chatId.equals(MainActivity.activeChatId)) {
