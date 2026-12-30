@@ -68,6 +68,11 @@ import {
   type PendingCallPayload,
 } from './services/notifications';
 import { clearPushQueue, flushPushQueue, isPushRelayConfigured } from './services/pushRelay';
+import {
+  checkForAppUpdate,
+  dismissUpdateTag,
+  type AppUpdateInfo,
+} from './services/updater';
 import type {
   ActiveCallSession,
   AppSettings,
@@ -115,6 +120,9 @@ const ProfileEditModal = lazy(() =>
 );
 const AdminPanel = lazy(() =>
   import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+const UpdateModal = lazy(() =>
+  import('./components/UpdateModal').then((m) => ({ default: m.UpdateModal }))
 );
 
 const CACHED_PROFILE_KEY = 'textify_cached_profile_v1';
@@ -191,6 +199,7 @@ export const App: React.FC = () => {
   const [friendProfileChatId, setFriendProfileChatId] = useState<string | null>(null);
   const [msgBanner, setMsgBanner] = useState<MessageBannerData | null>(null);
   const [typingNowMs, setTypingNowMs] = useState<number>(() => Date.now());
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Refs to keep Firestore listeners stable without missing or duplicating notifications
@@ -284,6 +293,10 @@ export const App: React.FC = () => {
       ) {
         return false;
       }
+      if (availableUpdate) {
+        setAvailableUpdate(null);
+        return true;
+      }
       if (friendProfileChatId) {
         setFriendProfileChatId(null);
         return true;
@@ -329,6 +342,7 @@ export const App: React.FC = () => {
     appLocked,
     incomingCall,
     connectingPendingCall,
+    availableUpdate,
     friendProfileChatId,
     editProfileOpen,
     createGroupOpen,
@@ -1313,6 +1327,34 @@ export const App: React.FC = () => {
     [chats]
   );
 
+  const handleCheckForUpdate = useCallback(async () => {
+    const res = await checkForAppUpdate({ force: true });
+    if (res.update) {
+      setAvailableUpdate(res.update);
+    } else if (res.error) {
+      showToast(res.error);
+    } else {
+      showToast(`You're on the latest version (v${res.installedVersion})`);
+    }
+  }, [showToast]);
+
+  // Non-blocking background update check 3s after signed-in launch (Android APK only)
+  useEffect(() => {
+    if (!profile || !emailVerified || !isNativeAndroid()) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void checkForAppUpdate({ force: false }).then((res) => {
+        if (cancelled || !res.update) return;
+        if (incomingCallRef.current || activeCallRef.current) return;
+        setAvailableUpdate(res.update);
+      });
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [profile?.uid, emailVerified]);
+
   const showMiniBar = Boolean(activeCall && activeCall.minimized && route.name !== 'splash');
   const showLockScreen = Boolean(
     profile &&
@@ -1720,6 +1762,7 @@ export const App: React.FC = () => {
               showToast('Account deleted permanently');
             }}
             onToast={showToast}
+            onCheckForUpdate={handleCheckForUpdate}
             onLockNow={() => setAppLocked(true)}
             onRegisterBackHandler={registerBackHandler}
             hasMiniCallBar={showMiniBar}
@@ -1880,6 +1923,20 @@ export const App: React.FC = () => {
               })();
             }}
           />
+        )}
+
+        {availableUpdate && !incomingCall && !(activeCall && !activeCall.minimized) && !showLockScreen && (
+          <Suspense fallback={null}>
+            <UpdateModal
+              update={availableUpdate}
+              onDismiss={() => setAvailableUpdate(null)}
+              onLater={() => {
+                dismissUpdateTag(availableUpdate.tag);
+                setAvailableUpdate(null);
+              }}
+              onToast={showToast}
+            />
+          </Suspense>
         )}
 
         <Toast message={toast} onDismiss={() => setToast(null)} />

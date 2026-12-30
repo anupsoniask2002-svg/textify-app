@@ -153,12 +153,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.8 with APK & AAB
+      - name: Publish GitHub Release v1.1.9 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.8
-          name: Textify v1.1.8
-          body: "Textify v1.1.8 — Fixes the screen-share stopped notification (explicitly clears the stuck ongoing alert, makes the stopped alert swipe-dismissible and auto-dismissing after 1.8s, and makes the bottom toast swipe/tap-dismissible in 1.8s), fixes call speaker routing via native Android AudioManager (MODE_IN_COMMUNICATION, AudioFocusRequest, API 31+ setCommunicationDevice with legacy fallback), fixes one-sided call disconnects (cancel-while-starting/answering guards, server ringing check, updateCallStatus retries, !snap.exists(), idempotent hangup, ICE recovery & failure teardown), and fixes dropped call voice (single persistent <audio> across Voice/Screen-share layout switches, muted <video>, audio track unmute/addtrack/gesture play retries, AEC/NS/AGC constraints, iceCandidatePoolSize: 4). Signed with the exact same permanent Textify key (versionCode 10108) for seamless in-place update over v1.1.7."
+          tag_name: v1.1.9
+          name: Textify v1.1.9
+          body: "Textify v1.1.9 — Adds free in-app updates via GitHub Releases: automatic background check (every 6h), manual Check for updates button in Settings → About, compact UpdateModal with release notes & live download progress, one-tap Android Install unknown apps flow, and dedicated UpdateFileProvider with HTTPS host allowlist, redirect validation, ZIP magic & package verification. Signed with the exact same permanent Textify key (versionCode 10109) for seamless in-place update over v1.1.8."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
