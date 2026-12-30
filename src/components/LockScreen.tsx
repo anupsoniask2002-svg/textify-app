@@ -71,7 +71,7 @@ const Keypad: React.FC<{
 }) => {
   const [pressedKey, setPressedKey] = useState<string | null>(null);
   const clearTimerRef = useRef<number | null>(null);
-  const pointerHandledRef = useRef<boolean>(false);
+  const lastPressRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
 
   useEffect(() => {
     return () => {
@@ -89,23 +89,26 @@ const Keypad: React.FC<{
     clearTimerRef.current = window.setTimeout(() => {
       setPressedKey(null);
       clearTimerRef.current = null;
-    }, 105);
+    }, 95);
   };
 
+  // Use pointerdown exclusively for touch/mouse so Android WebView synthetic clicks
+  // can NEVER double-press a key; only allow onClick for keyboard/TalkBack (detail === 0).
   const handleInstantPress = (key: string, action: () => void) => ({
     onPointerDown: (e: React.PointerEvent) => {
       if (disabled) return;
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.preventDefault();
-      pointerHandledRef.current = true;
+      const now = performance.now();
+      if (lastPressRef.current.key === key && now - lastPressRef.current.at < 75) {
+        return;
+      }
+      lastPressRef.current = { key, at: now };
       flashKey(key);
       action();
-      window.setTimeout(() => {
-        pointerHandledRef.current = false;
-      }, 280);
     },
-    onClick: () => {
-      if (disabled || pointerHandledRef.current) return;
+    onClick: (e: React.MouseEvent) => {
+      if (disabled || e.detail !== 0) return;
       flashKey(key);
       action();
     },
@@ -206,12 +209,22 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [unlocked, setUnlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const autoPromptedRef = useRef(false);
+  const digitsRef = useRef('');
+  const busyRef = useRef(false);
+  const lockedUntilRef = useRef(0);
+  const unlockedRef = useRef(false);
+
+  const syncDigits = useCallback((val: string) => {
+    digitsRef.current = val;
+    setDigits(val);
+  }, []);
 
   useEffect(() => {
     setPinExists(hasAppPin(uid));
   }, [uid]);
 
   const finishUnlock = useCallback(() => {
+    unlockedRef.current = true;
     setUnlocked(true);
     playPinSuccessSound(soundEnabled);
     triggerHaptic(vibrateEnabled, [18, 25, 22]);
@@ -260,24 +273,33 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     (msg: string) => {
       playPinErrorSound(soundEnabled);
       triggerHaptic(vibrateEnabled, [35, 35, 45]);
+      lockedUntilRef.current = performance.now() + 280;
+      syncDigits('');
       setError(msg);
       setShaking(true);
-      setDigits('');
       window.setTimeout(() => setShaking(false), 320);
     },
-    [soundEnabled, vibrateEnabled]
+    [soundEnabled, vibrateEnabled, syncDigits]
   );
 
   const handleDigit = useCallback(
     (d: string) => {
-      if (busy || unlocked || digits.length >= 4) return;
+      if (
+        busyRef.current ||
+        unlockedRef.current ||
+        performance.now() < lockedUntilRef.current ||
+        digitsRef.current.length >= 4
+      ) {
+        return;
+      }
       playPinKeySound(soundEnabled, d);
       triggerHaptic(vibrateEnabled, 10);
       setError(null);
-      const next = digits + d;
-      setDigits(next);
+      const next = digitsRef.current + d;
+      syncDigits(next);
       if (next.length < 4) return;
 
+      busyRef.current = true;
       setBusy(true);
       window.requestAnimationFrame(() => {
         void (async () => {
@@ -286,7 +308,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               if (setupStage === 'new') {
                 setFirstPin(next);
                 setSetupStage('confirm');
-                window.setTimeout(() => setDigits(''), 40);
+                lockedUntilRef.current = performance.now() + 140;
+                syncDigits('');
               } else if (next === firstPin) {
                 await setAppPin(uid, next);
                 setPinExists(true);
@@ -305,21 +328,29 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               triggerError('Wrong PIN. Please try again.');
             }
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         })();
       });
     },
-    [busy, unlocked, digits, soundEnabled, vibrateEnabled, pinExists, setupStage, firstPin, uid, finishUnlock, triggerError]
+    [soundEnabled, vibrateEnabled, pinExists, setupStage, firstPin, uid, finishUnlock, triggerError, syncDigits]
   );
 
   const handleBackspace = useCallback(() => {
-    if (busy || unlocked || digits.length === 0) return;
+    if (
+      busyRef.current ||
+      unlockedRef.current ||
+      performance.now() < lockedUntilRef.current ||
+      digitsRef.current.length === 0
+    ) {
+      return;
+    }
     playPinBackspaceSound(soundEnabled);
     triggerHaptic(vibrateEnabled, 8);
     setError(null);
-    setDigits((prev) => prev.slice(0, -1));
-  }, [busy, unlocked, digits.length, soundEnabled, vibrateEnabled]);
+    syncDigits(digitsRef.current.slice(0, -1));
+  }, [soundEnabled, vibrateEnabled, syncDigits]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -463,6 +494,15 @@ export const PinModal: React.FC<PinModalProps> = ({
   const [succeeded, setSucceeded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [deviceAvailable, setDeviceAvailable] = useState(false);
+  const digitsRef = useRef('');
+  const busyRef = useRef(false);
+  const lockedUntilRef = useRef(0);
+  const succeededRef = useRef(false);
+
+  const syncDigits = useCallback((val: string) => {
+    digitsRef.current = val;
+    setDigits(val);
+  }, []);
 
   useEffect(() => {
     if (!allowDeviceAuthOption) return;
@@ -477,6 +517,7 @@ export const PinModal: React.FC<PinModalProps> = ({
 
   const finishSuccess = useCallback(
     (method: 'pin' | 'device') => {
+      succeededRef.current = true;
       setSucceeded(true);
       playPinSuccessSound(soundEnabled);
       triggerHaptic(vibrateEnabled, [18, 22, 20]);
@@ -507,15 +548,17 @@ export const PinModal: React.FC<PinModalProps> = ({
     (msg: string) => {
       playPinErrorSound(soundEnabled);
       triggerHaptic(vibrateEnabled, [35, 35, 45]);
+      lockedUntilRef.current = performance.now() + 280;
+      syncDigits('');
       setError(msg);
       setShaking(true);
-      setDigits('');
       window.setTimeout(() => setShaking(false), 320);
     },
-    [soundEnabled, vibrateEnabled]
+    [soundEnabled, vibrateEnabled, syncDigits]
   );
 
   const handleUsePhoneLock = useCallback(async () => {
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -533,20 +576,29 @@ export const PinModal: React.FC<PinModalProps> = ({
         setError('No phone screen lock found. Set a 4-digit Textify PIN instead.');
       }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, [finishSuccess, kind, mode, uid]);
 
   const handleDigit = useCallback(
     (d: string) => {
-      if (busy || succeeded || digits.length >= 4) return;
+      if (
+        busyRef.current ||
+        succeededRef.current ||
+        performance.now() < lockedUntilRef.current ||
+        digitsRef.current.length >= 4
+      ) {
+        return;
+      }
       playPinKeySound(soundEnabled, d);
       triggerHaptic(vibrateEnabled, 10);
       setError(null);
-      const next = digits + d;
-      setDigits(next);
+      const next = digitsRef.current + d;
+      syncDigits(next);
       if (next.length < 4) return;
 
+      busyRef.current = true;
       setBusy(true);
       window.requestAnimationFrame(() => {
         void (async () => {
@@ -566,7 +618,8 @@ export const PinModal: React.FC<PinModalProps> = ({
                 finishSuccess('pin');
               } else {
                 playPinSuccessSound(soundEnabled);
-                window.setTimeout(() => setDigits(''), 40);
+                lockedUntilRef.current = performance.now() + 140;
+                syncDigits('');
                 setStage('new');
               }
               return;
@@ -574,7 +627,8 @@ export const PinModal: React.FC<PinModalProps> = ({
 
             if (stage === 'new') {
               setFirstPin(next);
-              window.setTimeout(() => setDigits(''), 40);
+              lockedUntilRef.current = performance.now() + 140;
+              syncDigits('');
               setStage('confirm');
               return;
             }
@@ -588,15 +642,13 @@ export const PinModal: React.FC<PinModalProps> = ({
               triggerError("PINs didn't match. Please start again.");
             }
           } finally {
+            busyRef.current = false;
             setBusy(false);
           }
         })();
       });
     },
     [
-      busy,
-      succeeded,
-      digits,
       soundEnabled,
       vibrateEnabled,
       stage,
@@ -608,16 +660,24 @@ export const PinModal: React.FC<PinModalProps> = ({
       saveNew,
       finishSuccess,
       triggerError,
+      syncDigits,
     ]
   );
 
   const handleBackspace = useCallback(() => {
-    if (busy || succeeded || digits.length === 0) return;
+    if (
+      busyRef.current ||
+      succeededRef.current ||
+      performance.now() < lockedUntilRef.current ||
+      digitsRef.current.length === 0
+    ) {
+      return;
+    }
     playPinBackspaceSound(soundEnabled);
     triggerHaptic(vibrateEnabled, 8);
     setError(null);
-    setDigits((prev) => prev.slice(0, -1));
-  }, [busy, succeeded, digits.length, soundEnabled, vibrateEnabled]);
+    syncDigits(digitsRef.current.slice(0, -1));
+  }, [soundEnabled, vibrateEnabled, syncDigits]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

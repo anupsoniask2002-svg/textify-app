@@ -353,7 +353,7 @@ export const FriendProfileModal: React.FC<FriendProfileModalProps> = ({
             ) : (
               <div className="rounded-2xl bg-[var(--bg-peach)] p-3.5 space-y-2.5">
                 <p className="text-[13px] font-bold text-[var(--ink-brand)]">
-                  Delete all messages in this chat?
+                  Clear all messages in this chat for you only?
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
