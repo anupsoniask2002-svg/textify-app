@@ -62,7 +62,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     return () => window.clearInterval(id);
   }, [cooldown]);
 
-  const typoSuggestion = detectEmailTypo(email);
+  const typoSuggestion =
+    email.trim().toLowerCase() === 'admin' ? null : detectEmailTypo(email);
 
   const friendlyError = (err: unknown): string => {
     const raw = err instanceof Error ? err.message : String(err);
@@ -374,7 +375,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <label className="flex items-center gap-2.5 rounded-2xl bg-[var(--bg-card)] px-3.5 py-3 ring-1 ring-[var(--border-input)] focus-within:ring-[var(--accent)]">
                 <Mail size={18} className="text-[var(--ink-muted)] shrink-0" />
                 <input
-                  type="email"
+                  type={mode === 'login' ? 'text' : 'email'}
+                  inputMode="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="Email address"
@@ -404,7 +406,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={mode === 'signup' ? 'Create password (6+ chars)' : 'Password'}
                 required
-                minLength={6}
+                minLength={mode === 'signup' ? 6 : 1}
                 autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                 className="w-full bg-transparent text-[14.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] outline-none"
               />

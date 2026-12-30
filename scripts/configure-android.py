@@ -42,6 +42,7 @@ required_perms = [
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
     '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />',
     '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />',
+    '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
 ]
 
 missing_perms = [p for p in required_perms if p.strip() not in txt]
@@ -1431,6 +1432,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -1438,12 +1441,19 @@ import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.media.AudioAttributes;
+import android.media.MediaScannerConnection;
 import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
@@ -2232,6 +2242,114 @@ public class TextifyNativePlugin extends Plugin {
             }
             call.resolve();
         });
+    }
+
+    @PluginMethod
+    public void saveFileToDownloads(PluginCall call) {
+        String rawName = call.getString("fileName", "textify_file");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        String dataBase64 = call.getString("dataBase64", "");
+        String folderKind = call.getString("folder", "downloads");
+
+        if (dataBase64 == null || dataBase64.isEmpty()) {
+            call.reject("Empty file data.");
+            return;
+        }
+        // Strip optional data URL prefix if caller passed raw data URI
+        int commaIdx = dataBase64.indexOf(',');
+        if (commaIdx >= 0 && dataBase64.startsWith("data:")) {
+            dataBase64 = dataBase64.substring(commaIdx + 1);
+        }
+        final String safeName = (rawName == null ? "textify_file" : rawName)
+            .replace('/', '_')
+            .replace('\\\\', '_')
+            .replaceAll("[\\r\\n\\t]", "_")
+            .trim();
+        final String finalName = safeName.isEmpty() ? ("textify_" + System.currentTimeMillis()) : safeName;
+        final String finalMime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+        final String cleanB64 = dataBase64;
+
+        new Thread(() -> {
+            try {
+                byte[] bytes = Base64.decode(cleanB64, Base64.DEFAULT);
+                String humanFolder;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContext().getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, finalName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, finalMime);
+                    Uri collection;
+                    if ("pictures".equals(folderKind) || finalMime.startsWith("image/")) {
+                        collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Textify");
+                        humanFolder = "Pictures/Textify";
+                    } else if ("movies".equals(folderKind) || finalMime.startsWith("video/")) {
+                        collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Textify");
+                        humanFolder = "Movies/Textify";
+                    } else {
+                        collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Textify");
+                        humanFolder = "Downloads/Textify";
+                    }
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    Uri uri = resolver.insert(collection, values);
+                    if (uri == null) {
+                        call.reject("Could not create destination file.");
+                        return;
+                    }
+                    try (OutputStream os = resolver.openOutputStream(uri)) {
+                        if (os == null) {
+                            resolver.delete(uri, null, null);
+                            call.reject("Could not open file stream.");
+                            return;
+                        }
+                        os.write(bytes);
+                        os.flush();
+                    } catch (Exception writeErr) {
+                        resolver.delete(uri, null, null);
+                        throw writeErr;
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    resolver.update(uri, done, null, null);
+                } else {
+                    File baseDir = "pictures".equals(folderKind) || finalMime.startsWith("image/")
+                        ? Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                        : "movies".equals(folderKind) || finalMime.startsWith("video/")
+                            ? Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+                            : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    File dir = new File(baseDir, "Textify");
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        dir = getContext().getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                        if (dir == null) dir = getContext().getFilesDir();
+                        humanFolder = dir.getAbsolutePath();
+                    } else {
+                        humanFolder = dir.getParentFile() != null
+                            ? (dir.getParentFile().getName() + "/Textify")
+                            : "Downloads/Textify";
+                    }
+                    File target = new File(dir, finalName);
+                    try (FileOutputStream fos = new FileOutputStream(target)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    MediaScannerConnection.scanFile(
+                        getContext(),
+                        new String[] { target.getAbsolutePath() },
+                        new String[] { finalMime },
+                        null
+                    );
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("saved", true);
+                ret.put("location", humanFolder + "/" + finalName);
+                call.resolve(ret);
+            } catch (Exception ex) {
+                call.reject(ex.getMessage() != null ? ex.getMessage() : "Could not save file.");
+            }
+        }).start();
     }
 
     @PluginMethod

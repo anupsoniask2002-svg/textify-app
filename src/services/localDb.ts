@@ -4,6 +4,7 @@ import type {
   MessageAttachment,
   MessageStatus,
   ParticipantProfile,
+  ReplyMeta,
 } from '../types';
 
 /**
@@ -82,6 +83,7 @@ export interface LocalMessageRecord {
   text?: string;
   stickerId?: string;
   attachment?: MessageAttachment;
+  replyTo?: ReplyMeta;
   time: string;
   createdAt: number;
   status: MessageStatus;
@@ -338,6 +340,7 @@ function toChatMessage(rec: LocalMessageRecord): ChatMessage {
     text: rec.text,
     stickerId: rec.stickerId,
     attachment: rec.attachment,
+    replyTo: rec.replyTo,
     createdAt: rec.createdAt,
     time: rec.time || formatClock(rec.createdAt),
     status: rec.status,
@@ -722,6 +725,7 @@ export async function saveOutgoingMessageAndQueueUpload(params: {
   text?: string;
   stickerId?: string;
   attachment?: MessageAttachment;
+  replyTo?: ReplyMeta;
   createdAt: number;
   pendingFor: string[];
   peerUid?: string;
@@ -738,6 +742,7 @@ export async function saveOutgoingMessageAndQueueUpload(params: {
     text: params.text,
     stickerId: params.stickerId,
     attachment: params.attachment,
+    replyTo: params.replyTo,
     time: formatClock(params.createdAt),
     createdAt: params.createdAt,
     status: 'sending',
@@ -897,6 +902,7 @@ export async function saveIncomingMessageAndQueueAck(params: {
   text?: string;
   stickerId?: string;
   attachment?: MessageAttachment;
+  replyTo?: ReplyMeta;
   createdAt: number;
   serverStatus: MessageStatus;
   pendingFor: string[];
@@ -932,6 +938,7 @@ export async function saveIncomingMessageAndQueueAck(params: {
         text: params.text,
         stickerId: params.stickerId,
         attachment: params.attachment,
+        replyTo: params.replyTo,
         time: formatClock(params.createdAt),
         createdAt: params.createdAt,
         status: pickHigherStatus('sent', params.serverStatus),
@@ -1019,6 +1026,7 @@ export async function saveIncomingMessageAndQueueAck(params: {
       text: isDeleted ? undefined : params.text,
       stickerId: isDeleted ? undefined : params.stickerId,
       attachment: isDeleted ? undefined : params.attachment,
+      replyTo: isDeleted ? undefined : params.replyTo,
       time: formatClock(params.createdAt),
       createdAt: params.createdAt,
       status: isFromMe ? pickHigherStatus('sent', params.serverStatus) : pickHigherStatus('sent', params.serverStatus),
@@ -1278,6 +1286,7 @@ export async function applyRevokeLocally(params: {
       text: undefined,
       stickerId: undefined,
       attachment: undefined,
+      replyTo: undefined,
       revoked: true,
       isReadByMe: true,
       syncState: 'server_cleaned',
@@ -1352,6 +1361,7 @@ export async function markLocalRevokedByMeAndQueue(
       text: undefined,
       stickerId: undefined,
       attachment: undefined,
+      replyTo: undefined,
       revoked: true,
       isReadByMe: true,
     });

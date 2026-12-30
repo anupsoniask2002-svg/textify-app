@@ -78,6 +78,7 @@ import type {
   MessageAttachment,
   MessageStatus,
   ParticipantProfile,
+  ReplyMeta,
   UserProfile,
 } from '../types';
 import { formatCurrentTime, formatDateDivider } from './storage';
@@ -927,6 +928,7 @@ async function processOutboxJob(ownerUid: string, job: OutboxJob): Promise<void>
     if (localMsg.text !== undefined) payload.text = localMsg.text;
     if (localMsg.stickerId !== undefined) payload.stickerId = localMsg.stickerId;
     if (localMsg.attachment !== undefined) payload.attachment = localMsg.attachment;
+    if (localMsg.replyTo !== undefined) payload.replyTo = localMsg.replyTo;
 
     const preview = derivePreviewText(localMsg);
     const batch = writeBatch(db);
@@ -1133,6 +1135,7 @@ async function ingestRelayDocs(
       text: data.text as string | undefined,
       stickerId: data.stickerId as string | undefined,
       attachment: data.attachment as MessageAttachment | undefined,
+      replyTo: data.replyTo as ReplyMeta | undefined,
       createdAt,
       serverStatus: (data.status as MessageStatus) || 'sent',
       pendingFor,
@@ -1370,7 +1373,8 @@ export async function sendTextMessage(
   sender: UserProfile,
   peerUid: string | undefined,
   text: string,
-  groupParticipants?: string[]
+  groupParticipants?: string[],
+  replyTo?: ReplyMeta
 ): Promise<void> {
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'message');
@@ -1386,6 +1390,7 @@ export async function sendTextMessage(
     msgId,
     senderName: sender.name,
     text,
+    replyTo,
     createdAt,
     pendingFor,
     peerUid,
@@ -1403,7 +1408,8 @@ export async function sendStickerMessage(
   peerUid: string | undefined,
   stickerId: string,
   _stickerLabel: string,
-  groupParticipants?: string[]
+  groupParticipants?: string[],
+  replyTo?: ReplyMeta
 ): Promise<void> {
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'sticker');
@@ -1418,6 +1424,7 @@ export async function sendStickerMessage(
     msgId,
     senderName: sender.name,
     stickerId,
+    replyTo,
     createdAt,
     pendingFor,
     peerUid,
@@ -1437,13 +1444,19 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'env',
+  'html', 'css', 'js', 'ts', 'tsx', 'jsx', 'py', 'java', 'c', 'cpp', 'sh',
+]);
+
 export async function sendFileMessage(
   chatId: string,
   sender: UserProfile,
   peerUid: string | undefined,
   file: File,
   duration?: string,
-  groupParticipants?: string[]
+  groupParticipants?: string[],
+  replyTo?: ReplyMeta
 ): Promise<{ usedStorage: boolean }> {
   if (!groupParticipants && peerUid) {
     await ensurePeerNotDeleted(peerUid, 'file');
@@ -1459,11 +1472,15 @@ export async function sendFileMessage(
       ? 'ppt'
       : ext === 'pdf'
         ? 'pdf'
-        : file.type.startsWith('image/')
+        : file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)
           ? 'image'
-          : file.type.startsWith('audio/')
-            ? 'audio'
-            : 'doc';
+          : file.type.startsWith('video/') || ['mp4', 'webm', 'mov', 'mkv', '3gp', 'm4v'].includes(ext)
+            ? 'video'
+            : file.type.startsWith('audio/') || ['mp3', 'm4a', 'wav', 'ogg'].includes(ext)
+              ? 'audio'
+              : file.type.startsWith('text/') || TEXT_EXTENSIONS.has(ext)
+                ? 'txt'
+                : 'doc';
 
   let url = '';
   let usedStorage = false;
@@ -1488,7 +1505,7 @@ export async function sendFileMessage(
     kind,
     fileName: file.name,
     fileSize: sizeStr,
-    mimeType: file.type || 'application/octet-stream',
+    mimeType: file.type || (kind === 'txt' ? 'text/plain' : 'application/octet-stream'),
     url,
     ...(duration ? { duration } : {}),
   };
@@ -1503,6 +1520,7 @@ export async function sendFileMessage(
     msgId,
     senderName: sender.name,
     attachment,
+    replyTo,
     createdAt,
     pendingFor,
     peerUid,

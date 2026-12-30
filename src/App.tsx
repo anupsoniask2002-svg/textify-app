@@ -95,7 +95,9 @@ import { CreateGroupModal } from './components/CreateGroupModal';
 import { QrModal } from './components/QrScannerModal';
 import { ProfileEditModal } from './components/AppModals';
 import { LockScreen } from './components/LockScreen';
+import { AdminPanel } from './components/AdminPanel';
 import { Toast } from './components/Toast';
+import { adminLogin } from './services/adminService';
 
 export const App: React.FC = () => {
   const initialLocal = useMemo(() => loadLocalState(), []);
@@ -106,6 +108,7 @@ export const App: React.FC = () => {
   const [splashDone, setSplashDone] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
   const [emailVerified, setEmailVerified] = useState<boolean>(false);
   const [appLocked, setAppLocked] = useState<boolean>(() => Boolean(initialLocal.settings.appLock));
   const [connectingPendingCall, setConnectingPendingCall] = useState<PendingCallPayload | null>(null);
@@ -1186,10 +1189,27 @@ export const App: React.FC = () => {
           <SplashScreen onComplete={() => setSplashDone(true)} />
         )}
 
-        {route.name === 'auth' && (
+        {adminToken && (
+          <AdminPanel
+            token={adminToken}
+            onLogout={() => {
+              setAdminToken(null);
+              showToast('Exited Admin Panel');
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {!adminToken && route.name === 'auth' && (
           <AuthScreen
             verifyEmail={profile && !emailVerified ? profile.email : null}
             onLogin={async (email, password) => {
+              if (email.trim().toLowerCase() === 'admin') {
+                const session = await adminLogin('admin', password);
+                setAdminToken(session.token);
+                showToast('Signed in to Admin Panel (users only)');
+                return;
+              }
               const p = await loginWithEmail(email, password);
               setProfile(p);
               const verified = Boolean(p.emailVerified);
@@ -1299,20 +1319,21 @@ export const App: React.FC = () => {
             fontSize={settings.fontSize}
             readReceipts={settings.readReceipts}
             onBack={() => setRoute({ name: 'home' })}
-            onSendMessage={async (chatId, text) => {
+            onSendMessage={async (chatId, text, replyTo) => {
               try {
                 await sendTextMessage(
                   chatId,
                   profile,
                   activeChat.peerUid,
                   text,
-                  activeChat.isGroup ? activeChat.participants : undefined
+                  activeChat.isGroup ? activeChat.participants : undefined,
+                  replyTo
                 );
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Failed to send');
               }
             }}
-            onSendSticker={async (chatId, stickerId, label) => {
+            onSendSticker={async (chatId, stickerId, label, replyTo) => {
               try {
                 await sendStickerMessage(
                   chatId,
@@ -1320,13 +1341,14 @@ export const App: React.FC = () => {
                   activeChat.peerUid,
                   stickerId,
                   label,
-                  activeChat.isGroup ? activeChat.participants : undefined
+                  activeChat.isGroup ? activeChat.participants : undefined,
+                  replyTo
                 );
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Failed to send sticker');
               }
             }}
-            onSendFile={async (chatId, file, duration) => {
+            onSendFile={async (chatId, file, duration, replyTo) => {
               try {
                 showToast(duration ? 'Sending voice note…' : `Sending ${file.name}…`);
                 const res = await sendFileMessage(
@@ -1335,7 +1357,8 @@ export const App: React.FC = () => {
                   activeChat.peerUid,
                   file,
                   duration,
-                  activeChat.isGroup ? activeChat.participants : undefined
+                  activeChat.isGroup ? activeChat.participants : undefined,
+                  replyTo
                 );
                 showToast(
                   duration

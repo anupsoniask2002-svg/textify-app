@@ -51,6 +51,12 @@ interface TextifyNativePluginInterface {
   }) => Promise<{ ok: boolean; reason?: string }>;
   setStatusBarStyle: (opts: { dark: boolean }) => Promise<void>;
   openEmail: (opts: { to: string; subject: string; body?: string }) => Promise<void>;
+  saveFileToDownloads: (opts: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+    folder: 'pictures' | 'movies' | 'downloads';
+  }) => Promise<{ saved: boolean; location: string }>;
   startScreenShare: () => Promise<{ started: boolean }>;
   stopScreenShare: () => Promise<void>;
   getFcmToken: () => Promise<{ token: string; deviceId: string }>;
@@ -375,6 +381,93 @@ export async function listenNativeScreenShare(handlers: {
 }
 
 export const SUPPORT_EMAIL = 'anupsoni.in@gmail.com';
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = () => reject(new Error('Could not read file bytes'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Saves an attachment directly to the phone's Gallery (Pictures/Textify or Movies/Textify)
+ * or Downloads/Textify folder via Android MediaStore — solving Android WebView ignoring <a download>!
+ * Falls back cleanly to standard browser download on desktop/web.
+ */
+export async function saveFileToDevice(
+  fileName: string,
+  mimeType: string | undefined,
+  url: string
+): Promise<{ saved: boolean; location: string; error?: string }> {
+  const safeMime = mimeType || 'application/octet-stream';
+  const folder: 'pictures' | 'movies' | 'downloads' = safeMime.startsWith('image/')
+    ? 'pictures'
+    : safeMime.startsWith('video/')
+      ? 'movies'
+      : 'downloads';
+
+  if (isNativeAndroid()) {
+    try {
+      let base64 = '';
+      if (url.startsWith('data:')) {
+        const comma = url.indexOf(',');
+        base64 = comma >= 0 ? url.slice(comma + 1) : url;
+      } else {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Download failed (${res.status})`);
+        base64 = await blobToBase64(await res.blob());
+      }
+      const result = await TextifyNative.saveFileToDownloads({
+        fileName,
+        mimeType: safeMime,
+        dataBase64: base64,
+        folder,
+      });
+      return { saved: Boolean(result?.saved), location: result?.location || `Downloads/Textify/${fileName}` };
+    } catch (err) {
+      return {
+        saved: false,
+        location: '',
+        error: err instanceof Error ? err.message : 'Could not save file on device',
+      };
+    }
+  }
+
+  // Standard web browser download
+  try {
+    let href = url;
+    let revoke = false;
+    if (url.startsWith('data:')) {
+      const bin = atob(url.split(',')[1] || '');
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      href = URL.createObjectURL(new Blob([bytes], { type: safeMime }));
+      revoke = true;
+    }
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (revoke) window.setTimeout(() => URL.revokeObjectURL(href), 4000);
+    return { saved: true, location: `Downloads/${fileName}` };
+  } catch (err) {
+    return {
+      saved: false,
+      location: '',
+      error: err instanceof Error ? err.message : 'Could not download file',
+    };
+  }
+}
 
 export async function openSupportEmail(subject = 'Textify App Support', body = ''): Promise<boolean> {
   try {
