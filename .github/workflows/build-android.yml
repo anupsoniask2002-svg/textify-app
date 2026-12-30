@@ -96,28 +96,48 @@ jobs:
       - name: Sync Capacitor Android
         run: npx cap sync android
 
-      - name: Build Debug APK & Release AAB
+      - name: Prepare permanent Textify signing keystore (enables in-place APK updates)
+        env:
+          TEXTIFY_KEY_PEM: ${{ secrets.TEXTIFY_KEY_PEM }}
+          TEXTIFY_CERT_PEM: ${{ secrets.TEXTIFY_CERT_PEM }}
+          TEXTIFY_KEYSTORE_PASS: ${{ secrets.TEXTIFY_KEYSTORE_PASS }}
+        run: |
+          if [ -z "${TEXTIFY_KEY_PEM}" ] || [ -z "${TEXTIFY_CERT_PEM}" ] || [ -z "${TEXTIFY_KEYSTORE_PASS}" ]; then
+            echo "::error::Missing permanent signing secrets (TEXTIFY_KEY_PEM / TEXTIFY_CERT_PEM / TEXTIFY_KEYSTORE_PASS) — refusing to generate an ephemeral key that breaks in-place APK updates!"
+            exit 1
+          fi
+          printf '%s\n' "${TEXTIFY_KEY_PEM}" > /tmp/textify_key.pem
+          printf '%s\n' "${TEXTIFY_CERT_PEM}" > /tmp/textify_cert.pem
+          openssl x509 -in /tmp/textify_cert.pem -noout -subject -dates -fingerprint -sha256
+          openssl pkcs12 -export \
+            -in /tmp/textify_cert.pem \
+            -inkey /tmp/textify_key.pem \
+            -out /tmp/textify-release.p12 \
+            -name textify \
+            -passout env:TEXTIFY_KEYSTORE_PASS
+          rm -f /tmp/textify_key.pem /tmp/textify_cert.pem
+          echo "TEXTIFY_KEYSTORE_PATH=/tmp/textify-release.p12" >> "$GITHUB_ENV"
+          echo "TEXTIFY_KEY_ALIAS=textify" >> "$GITHUB_ENV"
+
+      - name: Build Debug APK & Release AAB (permanently signed)
         working-directory: android
+        env:
+          TEXTIFY_KEYSTORE_PASS: ${{ secrets.TEXTIFY_KEYSTORE_PASS }}
+          TEXTIFY_KEY_PASS: ${{ secrets.TEXTIFY_KEYSTORE_PASS }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug bundleRelease --no-daemon --stacktrace
 
-      - name: Sign Release AAB (ephemeral keystore for preview) & collect outputs
+      - name: Collect permanently signed APK & AAB outputs
         working-directory: android
         run: |
-          keytool -genkeypair -v -keystore /tmp/textify-release.jks \
-            -alias textify -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass textify123 -keypass textify123 \
-            -dname "CN=Textify, OU=App, O=Textify, L=Mumbai, ST=MH, C=IN"
-          if [ -f app/build/outputs/bundle/release/app-release.aab ]; then
-            jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
-              -keystore /tmp/textify-release.jks -storepass textify123 -keypass textify123 \
-              app/build/outputs/bundle/release/app-release.aab textify
-          fi
           mkdir -p ../release-out
           cp app/build/outputs/apk/debug/app-debug.apk ../release-out/Textify.apk
           cp app/build/outputs/bundle/release/app-release.aab ../release-out/Textify.aab
+          rm -f /tmp/textify-release.p12
           ls -lh ../release-out/
+          keytool -printcert -jarfile ../release-out/Textify.apk | grep -E "Owner:|SHA256:" || true
+          keytool -printcert -jarfile ../release-out/Textify.aab | grep -E "Owner:|SHA256:" || true
 
       - name: Upload Textify APK
         uses: actions/upload-artifact@v4
@@ -133,12 +153,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.2 with APK & AAB
+      - name: Publish GitHub Release v1.1.3 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.2
-          name: Textify v1.1.2
-          body: "Textify v1.1.2 — Larger thumb-friendly App Lock & PIN modal keypad (74–78px keys, 28–31px bold numerals, 18–20px PIN dots), instant pointerdown key dialing with tactile press flash, dot pop animation, green verified flash, keyboard input support, and synthesized Web Audio keypad/backspace/success/error sound feedback (respecting Settings sound & vibration toggles)."
+          tag_name: v1.1.3
+          name: Textify v1.1.3
+          body: "Textify v1.1.3 — Keeps keyboard open while sending and recording voice notes, enables autocorrect/spellcheck/capitalization with EdgeToEdge IME bottom insets so keyboard suggestions stay visible and clickable, switches Clear Chat to per-user clearedAt (never deletes the friend's copy!), fixes Lock keypad double-press & leftover-digit bugs with synchronous guards, adds WhatsApp-style multi-select bulk message delete, and switches both APK & AAB to a permanent Textify signing certificate with monotonic versionCode (10103) so all future releases update in place without uninstalling. (One last uninstall is required when upgrading from v1.1.2 because older CI builds used random ephemeral debug keys.)"
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
