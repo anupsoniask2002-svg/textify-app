@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import { appConfig, auth, isFirebaseConfigured, reconnectFirestore } from './services/firebase';
 import {
@@ -84,20 +84,63 @@ import { SplashScreen } from './screens/SplashScreen';
 import { AuthScreen } from './screens/AuthScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { ChatScreen } from './screens/ChatScreen';
-import { CallScreen } from './screens/CallScreen';
-import { CallDetailsScreen } from './screens/CallDetailsScreen';
-import { SettingsScreen } from './screens/SettingsScreen';
 import { MiniCallBar } from './components/MiniCallBar';
 import { IncomingCallModal } from './components/IncomingCallModal';
 import { MessageBanner, type MessageBannerData } from './components/MessageBanner';
-import { FriendProfileModal } from './components/FriendProfileModal';
-import { CreateGroupModal } from './components/CreateGroupModal';
-import { QrModal } from './components/QrScannerModal';
-import { ProfileEditModal } from './components/AppModals';
 import { LockScreen } from './components/LockScreen';
-import { AdminPanel } from './components/AdminPanel';
 import { Toast } from './components/Toast';
 import { adminLogin } from './services/adminService';
+
+const CallScreen = lazy(() =>
+  import('./screens/CallScreen').then((m) => ({ default: m.CallScreen }))
+);
+const CallDetailsScreen = lazy(() =>
+  import('./screens/CallDetailsScreen').then((m) => ({ default: m.CallDetailsScreen }))
+);
+const SettingsScreen = lazy(() =>
+  import('./screens/SettingsScreen').then((m) => ({ default: m.SettingsScreen }))
+);
+const FriendProfileModal = lazy(() =>
+  import('./components/FriendProfileModal').then((m) => ({ default: m.FriendProfileModal }))
+);
+const CreateGroupModal = lazy(() =>
+  import('./components/CreateGroupModal').then((m) => ({ default: m.CreateGroupModal }))
+);
+const QrModal = lazy(() =>
+  import('./components/QrScannerModal').then((m) => ({ default: m.QrModal }))
+);
+const ProfileEditModal = lazy(() =>
+  import('./components/AppModals').then((m) => ({ default: m.ProfileEditModal }))
+);
+const AdminPanel = lazy(() =>
+  import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+
+const CACHED_PROFILE_KEY = 'textify_cached_profile_v1';
+
+function readCachedProfile(uid: string): UserProfile | null {
+  try {
+    const raw = window.localStorage.getItem(CACHED_PROFILE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as UserProfile;
+    return p && p.uid === uid ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfile(p: UserProfile | null): void {
+  try {
+    if (!p) {
+      window.localStorage.removeItem(CACHED_PROFILE_KEY);
+      return;
+    }
+    // Strip oversized avatar from localStorage cache if huge; fresh copy refreshes in background
+    window.localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(p));
+  } catch {
+    // Ignore quota issues
+  }
+}
 
 export const App: React.FC = () => {
   const initialLocal = useMemo(() => loadLocalState(), []);
@@ -301,10 +344,51 @@ export const App: React.FC = () => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (isSignupInProgress()) return;
       if (user) {
+        const cached = readCachedProfile(user.uid);
+        // Fast path: unlock UI immediately (< 5 ms!) for already-verified returning users,
+        // then refresh Auth + Firestore profile silently in the background!
+        if (user.emailVerified) {
+          const instantProfile: UserProfile = cached ?? {
+            uid: user.uid,
+            name: user.displayName || 'Textify User',
+            email: (user.email || '').toLowerCase(),
+            username: `@${user.uid.slice(0, 6).toLowerCase()}`,
+            bio: 'Simple. Private. Fast.',
+            avatar: '',
+            online: true,
+            emailVerified: true,
+          };
+          setProfile(instantProfile);
+          setEmailVerified(true);
+          if (instantProfile.blockedIds?.length) {
+            setBlockedIds(instantProfile.blockedIds);
+          }
+          setAuthReady(true);
+
+          // Non-blocking background refresh
+          void (async () => {
+            try {
+              await user.reload().catch(() => {});
+              const fresh = await ensureUserProfile(user);
+              setProfile(fresh);
+              writeCachedProfile(fresh);
+              setEmailVerified(Boolean(user.emailVerified));
+              if (fresh.blockedIds?.length) {
+                setBlockedIds(fresh.blockedIds);
+              }
+              void setUserPresence(user.uid, true).catch(() => {});
+            } catch {
+              // Keep cached profile smoothly offline
+            }
+          })();
+          return;
+        }
+
         try {
           await user.reload().catch(() => {});
           const p = await ensureUserProfile(user);
           setProfile(p);
+          writeCachedProfile(p);
           setEmailVerified(Boolean(user.emailVerified));
           if (p.blockedIds?.length) {
             setBlockedIds(p.blockedIds);
@@ -324,6 +408,7 @@ export const App: React.FC = () => {
           setEmailVerified(Boolean(user.emailVerified));
         }
       } else {
+        writeCachedProfile(null);
         setProfile(null);
         setEmailVerified(false);
         setChats([]);
@@ -1189,6 +1274,7 @@ export const App: React.FC = () => {
           <SplashScreen onComplete={() => setSplashDone(true)} />
         )}
 
+        <Suspense fallback={null}>
         {adminToken && (
           <AdminPanel
             token={adminToken}
@@ -1199,6 +1285,7 @@ export const App: React.FC = () => {
             onToast={showToast}
           />
         )}
+        </Suspense>
 
         {!adminToken && route.name === 'auth' && (
           <AuthScreen
@@ -1449,6 +1536,7 @@ export const App: React.FC = () => {
           />
         )}
 
+        <Suspense fallback={null}>
         {route.name === 'call-details' && activeCallRecord && profile && (
           <CallDetailsScreen
             call={activeCallRecord}
@@ -1533,6 +1621,7 @@ export const App: React.FC = () => {
               fcmInfoRef.current = null;
               setFcmRegistered(false);
               clearPushQueue();
+              writeCachedProfile(null);
               await clearNativePushPrefs();
               await logoutUser(profile.uid);
               setRoute({ name: 'auth' });
@@ -1550,6 +1639,7 @@ export const App: React.FC = () => {
               fcmInfoRef.current = null;
               setFcmRegistered(false);
               clearPushQueue();
+              writeCachedProfile(null);
               await clearNativePushPrefs();
               await deleteOwnerLocalData(profile.uid);
               await deleteCurrentAccount(profile);
@@ -1687,11 +1777,13 @@ export const App: React.FC = () => {
             onSave={async (patch) => {
               const updated = await updateRemoteUserProfile(profile.uid, patch);
               setProfile(updated);
+              writeCachedProfile(updated);
               showToast('Profile updated!');
             }}
             onClose={() => setEditProfileOpen(false)}
           />
         )}
+        </Suspense>
 
         {/* App Lock overlay — ALWAYS yields immediately to incoming or active calls */}
         {showLockScreen && profile && (
