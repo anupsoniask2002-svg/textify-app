@@ -61,6 +61,7 @@ import {
   listenFcmTokenRefresh,
   requestSystemNotificationPermission,
   setNativeActiveChatId,
+  setNativeCallAudioRoute,
   showSystemNotification,
   syncNativePushPrefs,
   syncNativeStatusBar,
@@ -180,6 +181,7 @@ export const App: React.FC = () => {
   const [localScreenPreview, setLocalScreenPreview] = useState<string | null>(null);
   const [peerScreenSharing, setPeerScreenSharing] = useState<boolean>(false);
   const callCtrlRef = useRef<LiveCallController | null>(null);
+  const callAttemptIdRef = useRef<number>(0);
   const lastHiddenAtRef = useRef<number>(0);
   const prevMsgCountRef = useRef<number>(0);
 
@@ -638,10 +640,11 @@ export const App: React.FC = () => {
         activeCallRef.current.callId === callId &&
         activeCallRef.current.phase === 'ringing'
       ) {
+        const realCallId = callCtrlRef.current?.callId || callId;
         cleanupCallMedia();
         setActiveCall(null);
-        if (!callId.startsWith('starting-')) {
-          void updateCallStatus(callId, 'missed', 0);
+        if (!realCallId.startsWith('starting-')) {
+          void updateCallStatus(realCallId, 'missed', 0);
         }
         showToast(`${contactName} didn't answer`);
       }
@@ -912,8 +915,10 @@ export const App: React.FC = () => {
   }, [profile?.uid, emailVerified, applyNativePendingCall]);
 
   const cleanupCallMedia = () => {
+    callAttemptIdRef.current += 1;
     callCtrlRef.current?.cleanup();
     callCtrlRef.current = null;
+    void setNativeCallAudioRoute(false, false);
     setLocalStream(null);
     setRemoteStream(null);
     setRemoteScreenFrame(null);
@@ -933,6 +938,8 @@ export const App: React.FC = () => {
       showToast('Mic/Camera unavailable on this device');
       return;
     }
+    cleanupCallMedia();
+    const attemptId = callAttemptIdRef.current;
     try {
       const tempId = `starting-${Date.now()}`;
       setActiveCall({
@@ -952,6 +959,7 @@ export const App: React.FC = () => {
         participants: [],
         isLiveWebRtc: true,
       });
+      void setNativeCallAudioRoute(true, true);
 
       const ctrl = await startLiveWebRtcCall({
         me: profile,
@@ -962,27 +970,52 @@ export const App: React.FC = () => {
           avatar: contact.avatar,
         },
         type: contact.type,
-        onRemoteStream: (stream) => setRemoteStream(stream),
-        onConnected: () =>
-          setActiveCall((prev) => (prev ? { ...prev, phase: 'connected' } : null)),
+        isCancelled: () => callAttemptIdRef.current !== attemptId,
+        onRemoteStream: (stream) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setRemoteStream(stream);
+        },
+        onConnected: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setActiveCall((prev) => (prev ? { ...prev, phase: 'connected' } : null));
+          void setNativeCallAudioRoute(true, activeCallRef.current?.speaker ?? true);
+        },
         onRemoteEnded: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
           cleanupCallMedia();
           setActiveCall(null);
           showToast('Call ended');
         },
-        onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
-        onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
-        onPeerScreenSharing: (sharing) => setPeerScreenSharing(sharing),
+        onRemoteScreenFrame: (dataUrl) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setRemoteScreenFrame(dataUrl);
+        },
+        onLocalScreenFrame: (dataUrl) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setLocalScreenPreview(dataUrl);
+        },
+        onPeerScreenSharing: (sharing) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setPeerScreenSharing(sharing);
+        },
         onLocalScreenStopped: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
           setLocalScreenPreview(null);
           setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
           showToast('Screen sharing stopped');
         },
       });
+      if (callAttemptIdRef.current !== attemptId) {
+        ctrl.cleanup();
+        void updateCallStatus(ctrl.callId, 'missed', 0);
+        return;
+      }
       callCtrlRef.current = ctrl;
       setLocalStream(ctrl.localStream);
       setActiveCall((prev) => (prev ? { ...prev, callId: ctrl.callId } : null));
+      void setNativeCallAudioRoute(true, activeCallRef.current?.speaker ?? true);
     } catch (err) {
+      if (callAttemptIdRef.current !== attemptId) return;
       cleanupCallMedia();
       setActiveCall(null);
       showToast(
@@ -997,8 +1030,11 @@ export const App: React.FC = () => {
     nativeIncomingIdRef.current = '';
     setIncomingCall(null);
     void cancelNativeCallNotification();
+    cleanupCallMedia();
+    const attemptId = callAttemptIdRef.current;
     try {
       const resolved = inc.offer ? inc : (await getCallById(inc.callId)) || inc;
+      if (callAttemptIdRef.current !== attemptId) return;
       if (resolved.status && resolved.status !== 'ringing') {
         cleanupCallMedia();
         setActiveCall(null);
@@ -1022,28 +1058,54 @@ export const App: React.FC = () => {
         participants: [],
         isLiveWebRtc: true,
       });
+      void setNativeCallAudioRoute(true, true);
       const ctrl = await answerLiveWebRtcCall({
         incoming: resolved,
-        onRemoteStream: (stream) => setRemoteStream(stream),
-        onConnected: () =>
-          setActiveCall((prev) => (prev ? { ...prev, phase: 'connected' } : null)),
+        isCancelled: () => callAttemptIdRef.current !== attemptId,
+        onRemoteStream: (stream) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setRemoteStream(stream);
+        },
+        onConnected: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setActiveCall((prev) => (prev ? { ...prev, phase: 'connected' } : null));
+          void setNativeCallAudioRoute(true, activeCallRef.current?.speaker ?? true);
+        },
         onRemoteEnded: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
           cleanupCallMedia();
           setActiveCall(null);
           showToast('Call ended');
         },
-        onRemoteScreenFrame: (dataUrl) => setRemoteScreenFrame(dataUrl),
-        onLocalScreenFrame: (dataUrl) => setLocalScreenPreview(dataUrl),
-        onPeerScreenSharing: (sharing) => setPeerScreenSharing(sharing),
+        onRemoteScreenFrame: (dataUrl) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setRemoteScreenFrame(dataUrl);
+        },
+        onLocalScreenFrame: (dataUrl) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setLocalScreenPreview(dataUrl);
+        },
+        onPeerScreenSharing: (sharing) => {
+          if (callAttemptIdRef.current !== attemptId) return;
+          setPeerScreenSharing(sharing);
+        },
         onLocalScreenStopped: () => {
+          if (callAttemptIdRef.current !== attemptId) return;
           setLocalScreenPreview(null);
           setActiveCall((prev) => (prev ? { ...prev, screenSharing: false } : null));
           showToast('Screen sharing stopped');
         },
       });
+      if (callAttemptIdRef.current !== attemptId) {
+        ctrl.cleanup();
+        void updateCallStatus(ctrl.callId, 'ended', 0);
+        return;
+      }
       callCtrlRef.current = ctrl;
       setLocalStream(ctrl.localStream);
+      void setNativeCallAudioRoute(true, activeCallRef.current?.speaker ?? true);
     } catch (err) {
+      if (callAttemptIdRef.current !== attemptId) return;
       cleanupCallMedia();
       setActiveCall(null);
       await updateCallStatus(inc.callId, 'declined', 0);
@@ -1099,16 +1161,25 @@ export const App: React.FC = () => {
   const handleEndActiveCall = async () => {
     if (!activeCall) return;
     const ending = activeCall;
+    const realCallId = callCtrlRef.current?.callId || ending.callId;
     cleanupCallMedia();
     setActiveCall(null);
-    if (!ending.callId.startsWith('starting-')) {
+    if (!realCallId.startsWith('starting-')) {
       await updateCallStatus(
-        ending.callId,
+        realCallId,
         ending.phase === 'connected' ? 'ended' : 'missed',
         ending.elapsedSec
       );
     }
     showToast(`Call with ${ending.contactName} ended`);
+  };
+
+  const handleToggleSpeaker = () => {
+    const current = activeCallRef.current;
+    if (!current) return;
+    const nextSpeaker = !current.speaker;
+    setActiveCall((prev) => (prev ? { ...prev, speaker: nextSpeaker } : null));
+    void setNativeCallAudioRoute(true, nextSpeaker);
   };
 
   const handleToggleMute = () => {
@@ -1666,9 +1737,7 @@ export const App: React.FC = () => {
             localScreenPreview={localScreenPreview}
             peerScreenSharing={peerScreenSharing}
             onMinimize={() => setActiveCall((prev) => (prev ? { ...prev, minimized: true } : null))}
-            onToggleSpeaker={() =>
-              setActiveCall((prev) => (prev ? { ...prev, speaker: !prev.speaker } : null))
-            }
+            onToggleSpeaker={handleToggleSpeaker}
             onToggleMute={handleToggleMute}
             onToggleCamera={handleToggleCamera}
             onToggleScreenShare={() => void handleToggleScreenShare()}
