@@ -153,12 +153,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.3 with APK & AAB
+      - name: Publish GitHub Release v1.1.4 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.3
-          name: Textify v1.1.3
-          body: "Textify v1.1.3 — Keeps keyboard open while sending and recording voice notes, enables autocorrect/spellcheck/capitalization with EdgeToEdge IME bottom insets so keyboard suggestions stay visible and clickable, switches Clear Chat to per-user clearedAt (never deletes the friend's copy!), fixes Lock keypad double-press & leftover-digit bugs with synchronous guards, adds WhatsApp-style multi-select bulk message delete, and switches both APK & AAB to a permanent Textify signing certificate with monotonic versionCode (10103) so all future releases update in place without uninstalling. (One last uninstall is required when upgrading from v1.1.2 because older CI builds used random ephemeral debug keys.)"
+          tag_name: v1.1.4
+          name: Textify v1.1.4
+          body: "Textify v1.1.4 (hotfix) — Removes duplicate IME bottom inset padding in MainActivity.java that caused a giant dark gray gap above Gboard in v1.1.3. Keeps adjustResize + interactive-widget=resizes-content + all v1.1.3 fixes intact. Signed with the exact same permanent Textify key and bumped to versionCode 10104 so it installs directly over v1.1.3 without uninstalling."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab
