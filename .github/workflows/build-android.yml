@@ -153,12 +153,12 @@ jobs:
           path: release-out/Textify.aab
           retention-days: 30
 
-      - name: Publish GitHub Release v1.1.6 with APK & AAB
+      - name: Publish GitHub Release v1.1.7 with APK & AAB
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.6
-          name: Textify v1.1.6
-          body: "Textify v1.1.6 — Adds zero-message-access Admin Panel (via encrypted Cloudflare Worker secret), full-screen in-app Photo/Video/.txt file viewer, real native Android MediaStore downloads (Pictures/Textify, Movies/Textify, Downloads/Textify), and WhatsApp-style swipe-to-reply with change/remove and tap-to-jump. Signed with the exact same permanent Textify key (versionCode 10106) so it installs directly over v1.1.5/v1.1.4/v1.1.3."
+          tag_name: v1.1.7
+          name: Textify v1.1.7
+          body: "Textify v1.1.7 — Replaces static image zoom with GPU pinch-to-zoom, clamped 1-finger drag/pan, double-tap zoom & swipe-down dismiss, and makes app launch dramatically faster via instant cached-profile startup, non-blocking fonts, 220ms splash, zero Base64 message scans on typing/online pings, and code-split lazy loading. Signed with the exact same permanent Textify key (versionCode 10107) for seamless in-place update over v1.1.6/v1.1.5."
           files: |
             release-out/Textify.apk
             release-out/Textify.aab

@@ -665,7 +665,14 @@ export async function upsertRemoteChatMetadata(
   const chatStore = tx.objectStore(STORE_CHATS);
   const msgStore = tx.objectStore(STORE_MESSAGES);
   const existing = (await reqToPromise(chatStore.get(cKey))) as LocalChatRecord | undefined;
-  const msgs = (await reqToPromise(msgStore.index('by_chat').getAll([ownerUid, remote.id]))) as LocalMessageRecord[];
+  const remoteClearedMs = remote.remoteClearedAtMs ?? 0;
+  const prevClearedMs = existing?.clearedAtMs ?? 0;
+  const willClearLocally = remoteClearedMs > prevClearedMs;
+  // Avoid reading megabytes of Base64 photo/video messages on every typing/online ping!
+  const needsMessageScan = willClearLocally || !existing;
+  const msgs = needsMessageScan
+    ? ((await reqToPromise(msgStore.index('by_chat').getAll([ownerUid, remote.id]))) as LocalMessageRecord[])
+    : [];
   const nextChat = mergeRecord(existing, msgs);
   if (clearedLocally && nextChat.clearedAtMs > 0) {
     for (const m of msgs) {
@@ -675,6 +682,7 @@ export async function upsertRemoteChatMetadata(
           text: undefined,
           stickerId: undefined,
           attachment: undefined,
+          replyTo: undefined,
           localDeleted: true,
           isReadByMe: true,
         });
