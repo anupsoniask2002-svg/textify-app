@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Database,
+  Download,
   Globe,
   HelpCircle,
   Info,
@@ -74,6 +75,7 @@ interface SettingsScreenProps {
   onDeleteAccount: () => Promise<void>;
   onSendPasswordReset: () => void;
   onToast: (msg: string) => void;
+  onCheckForUpdate?: () => Promise<void>;
   onLockNow?: () => void;
   onRegisterBackHandler?: (handler: () => boolean) => () => void;
   hasMiniCallBar?: boolean;
@@ -129,6 +131,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onDeleteAccount,
   onSendPasswordReset,
   onToast,
+  onCheckForUpdate,
   onLockNow,
   onRegisterBackHandler,
   hasMiniCallBar = false,
@@ -139,6 +142,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [sysNotifEnabled, setSysNotifEnabled] = useState<boolean>(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [pinDialog, setPinDialog] = useState<{
     kind: 'app' | 'twostep';
     mode: 'setup' | 'verify' | 'change';
@@ -887,6 +891,24 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-peach)] px-3.5 py-1 text-[12px] font-bold text-[var(--ink-brand)]">
               Firebase Connected · textify-9ba00
             </div>
+            {onCheckForUpdate && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={async () => {
+                  setCheckingUpdate(true);
+                  try {
+                    await onCheckForUpdate();
+                  } finally {
+                    setCheckingUpdate(false);
+                  }
+                }}
+                className="mt-2 inline-flex items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-5 py-2.5 text-[13.5px] font-bold text-white shadow-sm disabled:opacity-60 pressable"
+              >
+                <Download size={15} />
+                <span>{checkingUpdate ? 'Checking…' : 'Check for updates'}</span>
+              </button>
+            )}
           </div>
         );
       default:
