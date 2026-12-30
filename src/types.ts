@@ -14,7 +14,7 @@ export type FontSizeMode = 'small' | 'medium' | 'large';
 
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read';
 
-export type AttachmentKind = 'ppt' | 'pdf' | 'image' | 'doc' | 'audio';
+export type AttachmentKind = 'ppt' | 'pdf' | 'image' | 'video' | 'txt' | 'doc' | 'audio';
 
 export interface MessageAttachment {
   kind: AttachmentKind;
@@ -24,6 +24,14 @@ export interface MessageAttachment {
   /** Either an inline DataURL (<= 700KB free Firestore) or a Firebase Storage URL */
   url?: string;
   duration?: string;
+}
+
+export interface ReplyMeta {
+  id: string;
+  senderId: string;
+  senderName: string;
+  preview: string;
+  kind?: 'text' | 'sticker' | 'image' | 'video' | 'audio' | 'txt' | 'file';
 }
 
 export interface ChatMessage {
@@ -36,6 +44,7 @@ export interface ChatMessage {
   createdAt: number;
   status?: MessageStatus;
   attachment?: MessageAttachment;
+  replyTo?: ReplyMeta;
   deletedFor?: string[];
 }
 
