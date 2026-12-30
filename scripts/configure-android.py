@@ -120,15 +120,53 @@ if app_components_block:
 if "showWhenLocked" not in txt and 'android:name=".MainActivity"' in txt:
     txt = txt.replace(
         'android:name=".MainActivity"',
-        'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
+        'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"\n            android:windowSoftInputMode="adjustResize"',
+        1,
+    )
+elif "windowSoftInputMode" not in txt and 'android:name=".MainActivity"' in txt:
+    txt = txt.replace(
+        'android:name=".MainActivity"',
+        'android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"',
         1,
     )
 
 manifest.write_text(txt)
 
-# 2. Disable aggressive R8 shrinking + add Firebase Messaging & WorkManager dependencies
+# 2. Bump monotonic versionCode/versionName from package.json, wire permanent signingConfig
+#    (so every future APK updates cleanly in place without uninstalling!), disable aggressive R8
+#    shrinking, and add Firebase Messaging & WorkManager dependencies.
+import json
+pkg_version = json.loads(Path("package.json").read_text())["version"]
+parts = [int(x) for x in re.findall(r"\d+", pkg_version)[:3]]
+while len(parts) < 3:
+    parts.append(0)
+computed_version_code = parts[0] * 10000 + parts[1] * 100 + parts[2]
+
 gradle = Path("android/app/build.gradle")
 g_txt = gradle.read_text().replace("minifyEnabled true", "minifyEnabled false")
+g_txt = re.sub(r'versionCode\s+\d+', f'versionCode {computed_version_code}', g_txt, count=1)
+g_txt = re.sub(r'versionName\s+"[^"]*"', f'versionName "{pkg_version}"', g_txt, count=1)
+
+signing_block = """    signingConfigs {
+        textifyPermanent {
+            def ksPath = System.getenv("TEXTIFY_KEYSTORE_PATH")
+            if (ksPath != null && new File(ksPath).exists()) {
+                storeFile file(ksPath)
+                storeType "PKCS12"
+                storePassword System.getenv("TEXTIFY_KEYSTORE_PASS")
+                keyAlias System.getenv("TEXTIFY_KEY_ALIAS") ?: "textify"
+                keyPassword System.getenv("TEXTIFY_KEY_PASS") ?: System.getenv("TEXTIFY_KEYSTORE_PASS")
+            }
+        }
+    }
+"""
+if "textifyPermanent" not in g_txt and "    buildTypes {" in g_txt:
+    g_txt = g_txt.replace("    buildTypes {", signing_block + "    buildTypes {", 1)
+    g_txt = g_txt.replace(
+        "        release {",
+        "        debug {\n            if (System.getenv(\"TEXTIFY_KEYSTORE_PATH\")) {\n                signingConfig signingConfigs.textifyPermanent\n            }\n        }\n        release {\n            if (System.getenv(\"TEXTIFY_KEYSTORE_PATH\")) {\n                signingConfig signingConfigs.textifyPermanent\n            }",
+        1,
+    )
 
 fcm_deps = (
     "    implementation platform('com.google.firebase:firebase-bom:33.7.0')\n"
@@ -2313,12 +2351,16 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.SystemBarStyle;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.ArrayList;
@@ -2351,6 +2393,19 @@ public class MainActivity extends BridgeActivity {
             WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         barCtrl.setAppearanceLightStatusBars(true);
         barCtrl.setAppearanceLightNavigationBars(true);
+
+        // Apply IME (keyboard + autocorrect suggestion bar) bottom inset cleanly under EdgeToEdge
+        // so the composer and keyboard suggestions are never clipped or hidden behind the keyboard.
+        View contentView = findViewById(android.R.id.content);
+        if (contentView != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(contentView, (v, insets) -> {
+                Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
+                boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
+                v.setPadding(0, 0, 0, imeVisible ? imeInsets.bottom : 0);
+                return insets;
+            });
+            ViewCompat.requestApplyInsets(contentView);
+        }
 
         TextifyNativePlugin.ensureChannels(this);
         captureLaunchChat(getIntent());
@@ -2497,4 +2552,4 @@ public class MainActivity extends BridgeActivity {
 }
 """
 )
-print("Configured Android v1.1.1: IncomingCallActivity (call screen first!), BiometricPrompt/KeyguardManager device lock, FCM HTTP v1, DeliveredReceiptWorker, TextifyNativePlugin, ScreenShareService, MainActivity, Manifest.")
+print(f"Configured Android v{pkg_version} (versionCode {computed_version_code}): permanent signingConfig, IME adjustResize insets, IncomingCallActivity, BiometricPrompt/KeyguardManager device lock, FCM HTTP v1, DeliveredReceiptWorker.")
