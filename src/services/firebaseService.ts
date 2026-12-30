@@ -797,6 +797,9 @@ export function subscribeChats(
               )
             : Number(typingMap[peerUid] ?? 0);
           const lastMs = toMillis(data.lastMessageAt ?? data.createdAt);
+          const clearedMap = (data.clearedAt as Record<string, unknown>) ?? {};
+          const clearedAtMs = toMillis(clearedMap[myUid]);
+          const clearedAll = clearedAtMs > 0 && (lastMs === 0 || lastMs <= clearedAtMs);
           const serverStatus = (data.lastMessageStatus as MessageStatus) || 'delivered';
           const lastMessageStatus: MessageStatus = d.metadata.hasPendingWrites
             ? 'sending'
@@ -817,14 +820,15 @@ export function subscribeChats(
             createdBy: isGroup ? (data.createdBy as string | undefined) : undefined,
             online: Boolean(!isGroup && peer?.online),
             lastSeen: isGroup ? `${participants.length} members` : peer?.online ? 'Online' : 'Offline',
-            unreadCount: Number(unreadMap[myUid] ?? 0),
-            lastMessageText: (data.lastMessageText as string) || '',
-            lastMessageTime: data.lastMessageText ? formatClockFromMs(lastMs) : '',
-            lastMessageSenderId: (data.lastMessageSenderId as string) || '',
+            unreadCount: clearedAll ? 0 : Number(unreadMap[myUid] ?? 0),
+            lastMessageText: clearedAll ? '' : (data.lastMessageText as string) || '',
+            lastMessageTime: !clearedAll && data.lastMessageText ? formatClockFromMs(lastMs) : '',
+            lastMessageSenderId: clearedAll ? '' : (data.lastMessageSenderId as string) || '',
             lastMessageStatus,
             lastMessageAt: lastMs,
-            lastMessageId: (data.lastMessageId as string) || '',
+            lastMessageId: clearedAll ? '' : (data.lastMessageId as string) || '',
             lastMessagePending: d.metadata.hasPendingWrites,
+            clearedAtMs,
             peerTypingAt,
             messages: [],
           };
@@ -857,7 +861,8 @@ export function subscribeChats(
 export function subscribeMessages(
   chatId: string,
   onUpdate: (messages: ChatMessage[]) => void,
-  myUid?: string
+  myUid?: string,
+  clearedAtMs = 0
 ): Unsubscribe {
   const q = query(
     collection(db, 'chats', chatId, 'messages'),
@@ -867,8 +872,18 @@ export function subscribeMessages(
   return onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
     const msgs: ChatMessage[] = snap.docs
       .filter((d) => {
-        const deletedFor = d.data().deletedFor;
-        return !(myUid && Array.isArray(deletedFor) && deletedFor.includes(myUid));
+        const data = d.data();
+        const deletedFor = data.deletedFor;
+        if (myUid && Array.isArray(deletedFor) && deletedFor.includes(myUid)) {
+          return false;
+        }
+        if (clearedAtMs > 0) {
+          const ms = toMillis(data.createdAt);
+          if (ms > 0 && ms <= clearedAtMs) {
+            return false;
+          }
+        }
+        return true;
       })
       .map((d) => {
         const data = d.data();
@@ -1143,20 +1158,24 @@ export async function deleteMessageForMe(
   });
 }
 
-export async function deleteRemoteMessage(
+export async function deleteMessagesForMe(
   chatId: string,
-  msgId: string,
-  myUid?: string
+  msgIds: string[],
+  myUid: string
 ): Promise<void> {
-  const ref = doc(db, 'chats', chatId, 'messages', msgId);
-  if (myUid) {
-    const snap = await getDoc(ref);
-    if (snap.exists() && snap.data()?.senderId !== myUid) {
-      throw new Error('You can only delete your own messages for everyone.');
-    }
+  if (!msgIds.length) return;
+  for (let i = 0; i < msgIds.length; i += 400) {
+    const batch = writeBatch(db);
+    msgIds.slice(i, i + 400).forEach((id) => {
+      batch.update(doc(db, 'chats', chatId, 'messages', id), {
+        deletedFor: arrayUnion(myUid),
+      });
+    });
+    await batch.commit();
   }
-  await deleteDoc(ref);
-  // Keep Home screen preview in sync if the newest message was deleted
+}
+
+async function syncChatPreviewAfterDelete(chatId: string): Promise<void> {
   try {
     const latestSnap = await getDocs(
       query(collection(db, 'chats', chatId, 'messages'), orderBy('createdAt', 'desc'), limit(1))
@@ -1192,12 +1211,60 @@ export async function deleteRemoteMessage(
   }
 }
 
-export async function clearRemoteChat(chatId: string): Promise<void> {
-  const snap = await getDocs(collection(db, 'chats', chatId, 'messages'));
-  const batch = writeBatch(db);
-  snap.docs.forEach((d) => batch.delete(d.ref));
-  batch.update(doc(db, 'chats', chatId), { lastMessageText: '', lastMessageSenderId: '' });
-  await batch.commit();
+export async function deleteRemoteMessage(
+  chatId: string,
+  msgId: string,
+  myUid?: string
+): Promise<void> {
+  const ref = doc(db, 'chats', chatId, 'messages', msgId);
+  if (myUid) {
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data()?.senderId !== myUid) {
+      throw new Error('You can only delete your own messages for everyone.');
+    }
+  }
+  await deleteDoc(ref);
+  await syncChatPreviewAfterDelete(chatId);
+}
+
+export async function deleteRemoteMessages(
+  chatId: string,
+  msgIds: string[],
+  myUid: string
+): Promise<number> {
+  if (!msgIds.length) return 0;
+  const refsToDelete: ReturnType<typeof doc>[] = [];
+  for (const id of msgIds) {
+    const ref = doc(db, 'chats', chatId, 'messages', id);
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data()?.senderId === myUid) {
+      refsToDelete.push(ref);
+    }
+  }
+  if (!refsToDelete.length) {
+    throw new Error('You can only delete your own messages for everyone.');
+  }
+  for (let i = 0; i < refsToDelete.length; i += 400) {
+    const batch = writeBatch(db);
+    refsToDelete.slice(i, i + 400).forEach((r) => batch.delete(r));
+    await batch.commit();
+  }
+  await syncChatPreviewAfterDelete(chatId);
+  return refsToDelete.length;
+}
+
+/**
+ * Per-user clear chat: records server-authoritative `clearedAt.{myUid}` so clearing
+ * NEVER removes messages or Home previews for the other person in the chat.
+ */
+export async function clearRemoteChat(chatId: string, myUid: string): Promise<void> {
+  if (!myUid) {
+    throw new Error('Sign in required to clear chat.');
+  }
+  await updateDoc(doc(db, 'chats', chatId), {
+    [`clearedAt.${myUid}`]: serverTimestamp(),
+    [`unread.${myUid}`]: 0,
+  });
 }
 
 export async function removeFriendAndChat(

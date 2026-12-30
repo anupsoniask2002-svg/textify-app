@@ -786,7 +786,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             {holdConfirm === 'clear' ? (
               <div className="rounded-2xl bg-[var(--bg-peach)] p-4 space-y-3">
                 <p className="text-[13.5px] font-bold text-[var(--ink-brand)]">
-                  Clear all messages with {holdChat.name}?
+                  Clear all messages with {holdChat.name} for you only?
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button

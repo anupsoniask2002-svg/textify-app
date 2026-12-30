@@ -9,7 +9,9 @@ import {
   deleteCallRecord,
   deleteCurrentAccount,
   deleteMessageForMe,
+  deleteMessagesForMe,
   deleteRemoteMessage,
+  deleteRemoteMessages,
   ensureUserProfile,
   findUserByQuery,
   getCallById,
@@ -499,6 +501,8 @@ export const App: React.FC = () => {
 
   // Subscribe to active chat messages & mark read + play chime on new incoming message
   const activeChatId = route.name === 'chat' ? route.chatId : '';
+  const activeChatBase = route.name === 'chat' ? chats.find((c) => c.id === route.chatId) : undefined;
+  const activeClearedAtMs = activeChatBase?.clearedAtMs ?? 0;
   activeChatIdRef.current = activeChatId;
   useEffect(() => {
     void setNativeActiveChatId(activeChatId);
@@ -509,28 +513,40 @@ export const App: React.FC = () => {
       prevMsgCountRef.current = 0;
       return;
     }
-    const unsub = subscribeMessages(activeChatId, (msgs) => {
-      const hasUnreadFromPeer = msgs.some(
-        (m) => m.senderId !== profile.uid && m.status !== 'read' && m.status !== 'sending'
-      );
-      if (hasUnreadFromPeer) {
-        void markChatRead(activeChatId, profile.uid, settings.readReceipts);
-      }
-      if (prevMsgCountRef.current > 0 && msgs.length > prevMsgCountRef.current) {
-        const newest = msgs[msgs.length - 1];
-        if (newest && newest.senderId !== profile.uid && !document.hidden) {
-          playMessageChime(settings.messageSounds);
-          triggerHaptic(settings.vibration, 20);
+    const unsub = subscribeMessages(
+      activeChatId,
+      (msgs) => {
+        const hasUnreadFromPeer = msgs.some(
+          (m) => m.senderId !== profile.uid && m.status !== 'read' && m.status !== 'sending'
+        );
+        if (hasUnreadFromPeer) {
+          void markChatRead(activeChatId, profile.uid, settings.readReceipts);
         }
-      }
-      prevMsgCountRef.current = msgs.length;
-      setActiveMessages(msgs);
-    }, profile.uid);
+        if (prevMsgCountRef.current > 0 && msgs.length > prevMsgCountRef.current) {
+          const newest = msgs[msgs.length - 1];
+          if (newest && newest.senderId !== profile.uid && !document.hidden) {
+            playMessageChime(settings.messageSounds);
+            triggerHaptic(settings.vibration, 20);
+          }
+        }
+        prevMsgCountRef.current = msgs.length;
+        setActiveMessages(msgs);
+      },
+      profile.uid,
+      activeClearedAtMs
+    );
     return () => unsub();
-  }, [activeChatId, profile?.uid, emailVerified, settings.messageSounds, settings.vibration, settings.readReceipts]);
+  }, [
+    activeChatId,
+    activeClearedAtMs,
+    profile?.uid,
+    emailVerified,
+    settings.messageSounds,
+    settings.vibration,
+    settings.readReceipts,
+  ]);
 
   // Live presence subscription for active chat peer
-  const activeChatBase = route.name === 'chat' ? chats.find((c) => c.id === route.chatId) : undefined;
   const activePeerUid = activeChatBase && !activeChatBase.isGroup ? activeChatBase.peerUid : '';
   useEffect(() => {
     if (!activePeerUid || !emailVerified) {
@@ -1253,8 +1269,8 @@ export const App: React.FC = () => {
             onOpenChat={(id) => void handleOpenChat(id)}
             onOpenFriendProfile={(id) => setFriendProfileChatId(id)}
             onClearChat={async (chatId) => {
-              await clearRemoteChat(chatId);
-              showToast('Chat cleared');
+              await clearRemoteChat(chatId, profile.uid);
+              showToast('Chat cleared for you');
             }}
             onDeleteChat={async (chat) => {
               if (chat.isGroup) {
@@ -1374,10 +1390,26 @@ export const App: React.FC = () => {
                 showToast(err instanceof Error ? err.message : 'Delete failed');
               }
             }}
+            onDeleteMessages={async (chatId, msgIds) => {
+              try {
+                const count = await deleteRemoteMessages(chatId, msgIds, profile.uid);
+                showToast(`Deleted ${count} message${count === 1 ? '' : 's'} for everyone`);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Delete failed');
+              }
+            }}
+            onDeleteMessagesForMe={async (chatId, msgIds) => {
+              try {
+                await deleteMessagesForMe(chatId, msgIds, profile.uid);
+                showToast(`Deleted ${msgIds.length} message${msgIds.length === 1 ? '' : 's'} for you`);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Delete failed');
+              }
+            }}
             onClearChat={async (chatId) => {
               try {
-                await clearRemoteChat(chatId);
-                showToast('Chat cleared');
+                await clearRemoteChat(chatId, profile.uid);
+                showToast('Chat cleared for you');
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Could not clear chat');
               }
@@ -1480,8 +1512,8 @@ export const App: React.FC = () => {
             onEditProfile={() => setEditProfileOpen(true)}
             onOpenQr={() => setQrOpen(true)}
             onClearAllChats={() => {
-              chats.forEach((c) => void clearRemoteChat(c.id));
-              showToast('All chats cleared');
+              chats.forEach((c) => void clearRemoteChat(c.id, profile.uid));
+              showToast('All chats cleared for you');
             }}
             onSendPasswordReset={() => {
               void resetPassword(profile.email)
@@ -1627,8 +1659,8 @@ export const App: React.FC = () => {
               handleToggleBlock(friendProfileChat.peerUid || friendProfileChat.id)
             }
             onClearChat={async () => {
-              await clearRemoteChat(friendProfileChat.id);
-              showToast('Chat cleared');
+              await clearRemoteChat(friendProfileChat.id, profile.uid);
+              showToast('Chat cleared for you');
             }}
             onAddMembers={async (members) => {
               await addGroupMembers(friendProfileChat.id, members);
