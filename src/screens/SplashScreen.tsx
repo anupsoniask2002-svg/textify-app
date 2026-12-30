@@ -13,7 +13,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onComplete }) => {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const timer = window.setTimeout(
       () => onCompleteRef.current(),
-      reduced ? 280 : 650
+      reduced ? 100 : 220
     );
     return () => window.clearTimeout(timer);
   }, []);
