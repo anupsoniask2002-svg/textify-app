@@ -79,17 +79,43 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   }, [localStream, call.cameraOn, isVideoLayout]);
 
   useEffect(() => {
-    if (remoteStream) {
-      if (remoteVideoRef.current) {
+    if (!remoteStream) return;
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.muted = true;
+      if (remoteVideoRef.current.srcObject !== remoteStream) {
         remoteVideoRef.current.srcObject = remoteStream;
-        void remoteVideoRef.current.play().catch(() => {});
       }
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = remoteStream;
-        void remoteAudioRef.current.play().catch(() => {});
-      }
+      void remoteVideoRef.current.play().catch(() => {});
     }
-  }, [remoteStream, hasRemoteVideo]);
+  }, [remoteStream, hasRemoteVideo, isVideoLayout]);
+
+  useEffect(() => {
+    const el = remoteAudioRef.current;
+    if (!el || !remoteStream) return;
+    const ensurePlay = () => {
+      el.muted = false;
+      el.volume = 1;
+      if (el.srcObject !== remoteStream) {
+        el.srcObject = remoteStream;
+      }
+      void el.play().catch(() => {});
+    };
+    ensurePlay();
+    const audioTracks = remoteStream.getAudioTracks();
+    audioTracks.forEach((t) => {
+      t.addEventListener('unmute', ensurePlay);
+    });
+    remoteStream.addEventListener('addtrack', ensurePlay);
+    const onGesture = () => ensurePlay();
+    window.addEventListener('pointerdown', onGesture, { passive: true });
+    return () => {
+      audioTracks.forEach((t) => {
+        t.removeEventListener('unmute', ensurePlay);
+      });
+      remoteStream.removeEventListener('addtrack', ensurePlay);
+      window.removeEventListener('pointerdown', onGesture);
+    };
+  }, [remoteStream]);
 
   const availableContacts = contacts.filter(
     (c) =>
@@ -100,18 +126,21 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   );
 
   // Clean unobstructed VIDEO / SCREEN-SHARE layout (tap video to hide/show controls!)
-  if (isVideoLayout) {
-    return (
+  // Single persistent <audio> stays mounted outside the layout branch so switching between
+  // Voice and Screen-share/Video never unmounts or silences remote audio!
+  return (
+    <>
+      <audio ref={remoteAudioRef} autoPlay playsInline />
+      {isVideoLayout ? (
       <div
         className="absolute inset-0 z-40 flex flex-col bg-[#140F0C] overflow-hidden select-none"
         onClick={() => setControlsVisible((v) => !v)}
       >
-        <audio ref={remoteAudioRef} autoPlay playsInline />
-
         <video
           ref={remoteVideoRef}
           autoPlay
           playsInline
+          muted
           className={`absolute inset-0 w-full h-full object-cover z-0 ${remoteScreenFrame ? 'opacity-0' : ''}`}
         />
 
@@ -345,13 +374,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           </div>
         )}
       </div>
-    );
-  }
-
-  // Spacious Warm VOICE Call Layout (with Screen Share button!)
-  return (
+      ) : (
     <div className="absolute inset-0 z-40 flex flex-col bg-[var(--bg-app)] overflow-hidden select-none">
-      <audio ref={remoteAudioRef} autoPlay playsInline />
       <CallWaves />
 
       <header className="relative z-20 safe-top px-3 pb-2 flex items-center justify-between shrink-0">
@@ -614,5 +638,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         </div>
       )}
     </div>
+      )}
+    </>
   );
 };

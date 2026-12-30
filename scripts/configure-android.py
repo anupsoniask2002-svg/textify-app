@@ -343,6 +343,8 @@ public class ScreenShareService extends Service {
 
     private static final String CHANNEL_ID = "textify_screen_share";
     private static final int NOTIF_ID = 3001;
+    private static final int STOPPED_NOTIF_ID = 3002;
+    private static final long STOPPED_TIMEOUT_MS = 1800L;
     private static final int MAX_DIM = 540;
     private static final long MIN_FRAME_INTERVAL_MS = 220;
 
@@ -353,6 +355,7 @@ public class ScreenShareService extends Service {
     private Handler captureHandler;
     private volatile long lastFrameMs = 0;
     private volatile boolean stopping = false;
+    private volatile boolean stoppedNotifPosted = false;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -367,6 +370,8 @@ public class ScreenShareService extends Service {
         }
         if (ACTION_START.equals(intent.getAction())) {
             stopping = false;
+            stoppedNotifPosted = false;
+            cancelStoppedNotification(this);
             ensureChannel();
             Notification notif = buildNotification();
             try {
@@ -523,8 +528,67 @@ public class ScreenShareService extends Service {
         }
     }
 
+    static void cancelOngoingNotification(Context ctx) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_ID);
+        } catch (Exception ignored) {}
+    }
+
+    static void cancelStoppedNotification(Context ctx) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(STOPPED_NOTIF_ID);
+        } catch (Exception ignored) {}
+    }
+
+    private void removeOngoingNotification() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {}
+        cancelOngoingNotification(this);
+    }
+
+    private void showStoppedNotification() {
+        if (stoppedNotifPosted) return;
+        stoppedNotifPosted = true;
+        final Context appCtx = getApplicationContext();
+        try {
+            ensureChannel();
+            NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            NotificationCompat.Builder b = new NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_textify)
+                .setColor(0xFFEF8826)
+                .setContentTitle("Screen sharing stopped")
+                .setContentText("Your screen is no longer being shared.")
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                b.setTimeoutAfter(STOPPED_TIMEOUT_MS);
+            }
+            nm.notify(STOPPED_NOTIF_ID, b.build());
+            new Handler(Looper.getMainLooper()).postDelayed(
+                () -> cancelStoppedNotification(appCtx),
+                STOPPED_TIMEOUT_MS
+            );
+        } catch (Exception ignored) {}
+    }
+
     private void cleanupAndStop(boolean notifyJs) {
-        if (stopping) return;
+        boolean wasActive = (mediaProjection != null || virtualDisplay != null || imageReader != null);
+        if (stopping) {
+            removeOngoingNotification();
+            stopSelf();
+            return;
+        }
         stopping = true;
         try {
             if (virtualDisplay != null) {
@@ -555,9 +619,10 @@ public class ScreenShareService extends Service {
         if (notifyJs) {
             TextifyNativePlugin.emitScreenShareStopped();
         }
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } catch (Exception ignored) {}
+        removeOngoingNotification();
+        if (wasActive && notifyJs) {
+            showStoppedNotification();
+        }
         stopSelf();
     }
 
@@ -1441,6 +1506,9 @@ import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
@@ -1454,6 +1522,7 @@ import android.util.Base64;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.util.List;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
@@ -1488,11 +1557,21 @@ public class TextifyNativePlugin extends Plugin {
     private static final Object DEDUP_LOCK = new Object();
     private static final int MAX_DEDUP_KEYS = 60;
     private static volatile TextifyNativePlugin instance;
+    private boolean callAudioActive = false;
+    private int prevAudioMode = AudioManager.MODE_NORMAL;
+    private AudioFocusRequest callFocusRequest = null;
+    private final AudioManager.OnAudioFocusChangeListener callFocusListener = focusChange -> {};
 
     @Override
     public void load() {
         super.load();
         instance = this;
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        restoreCallAudio();
+        super.handleOnDestroy();
     }
 
     static synchronized String getOrCreateDeviceId(Context ctx) {
@@ -2210,11 +2289,168 @@ public class TextifyNativePlugin extends Plugin {
     @PluginMethod
     public void stopScreenShare(PluginCall call) {
         try {
+            ScreenShareService.cancelOngoingNotification(getContext());
             Intent svc = new Intent(getContext(), ScreenShareService.class);
             svc.setAction(ScreenShareService.ACTION_STOP);
             getContext().startService(svc);
         } catch (Exception ignored) {}
         call.resolve();
+    }
+
+    private void applyCallSpeakerDevice(AudioManager am, boolean speaker) {
+        boolean routed = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
+                AudioDeviceInfo target = null;
+                if (speaker) {
+                    for (AudioDeviceInfo d : devices) {
+                        if (d.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                            target = d;
+                            break;
+                        }
+                    }
+                } else {
+                    int[] preferredOrder = new int[] {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    };
+                    for (int wantType : preferredOrder) {
+                        for (AudioDeviceInfo d : devices) {
+                            if (d.getType() == wantType) {
+                                target = d;
+                                break;
+                            }
+                        }
+                        if (target != null) break;
+                    }
+                }
+                if (target != null) {
+                    routed = am.setCommunicationDevice(target);
+                } else if (!speaker) {
+                    am.clearCommunicationDevice();
+                    routed = true;
+                }
+            } catch (Exception ignored) {
+                routed = false;
+            }
+        }
+        if (!routed) {
+            try {
+                am.setSpeakerphoneOn(speaker);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void restoreCallAudio() {
+        try {
+            Context ctx = getContext();
+            if (ctx == null) return;
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    try {
+                        am.clearCommunicationDevice();
+                    } catch (Exception ignored) {}
+                }
+                try {
+                    am.setSpeakerphoneOn(false);
+                } catch (Exception ignored) {}
+                if (callAudioActive) {
+                    try {
+                        am.setMode(prevAudioMode == AudioManager.MODE_IN_COMMUNICATION ? AudioManager.MODE_NORMAL : prevAudioMode);
+                    } catch (Exception ignored) {}
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            if (callFocusRequest != null) {
+                                am.abandonAudioFocusRequest(callFocusRequest);
+                                callFocusRequest = null;
+                            }
+                        } else {
+                            am.abandonAudioFocus(callFocusListener);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            Activity act = getActivity();
+            if (act != null && callAudioActive) {
+                act.setVolumeControlStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            callAudioActive = false;
+        }
+    }
+
+    @PluginMethod
+    public void setCallAudioRoute(PluginCall call) {
+        boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
+        boolean speaker = Boolean.TRUE.equals(call.getBoolean("speaker", true));
+        Runnable task = () -> {
+            JSObject ret = new JSObject();
+            try {
+                if (!active) {
+                    restoreCallAudio();
+                    ret.put("active", false);
+                    ret.put("speaker", false);
+                    ret.put("applied", true);
+                    call.resolve(ret);
+                    return;
+                }
+                AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) {
+                    ret.put("applied", false);
+                    call.resolve(ret);
+                    return;
+                }
+                if (!callAudioActive) {
+                    prevAudioMode = am.getMode();
+                    callAudioActive = true;
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            AudioAttributes attrs = new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build();
+                            callFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                                .setAudioAttributes(attrs)
+                                .setAcceptsDelayedFocusGain(false)
+                                .setOnAudioFocusChangeListener(callFocusListener)
+                                .build();
+                            am.requestAudioFocus(callFocusRequest);
+                        } else {
+                            am.requestAudioFocus(
+                                callFocusListener,
+                                AudioManager.STREAM_VOICE_CALL,
+                                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                            );
+                        }
+                    } catch (Exception ignored) {}
+                    Activity act = getActivity();
+                    if (act != null) {
+                        act.setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
+                    }
+                }
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                applyCallSpeakerDevice(am, speaker);
+                ret.put("active", true);
+                ret.put("speaker", speaker);
+                ret.put("applied", true);
+            } catch (Exception ex) {
+                ret.put("applied", false);
+            }
+            call.resolve(ret);
+        };
+        Activity act = getActivity();
+        if (act != null) {
+            act.runOnUiThread(task);
+        } else {
+            task.run();
+        }
     }
 
     @PluginMethod
